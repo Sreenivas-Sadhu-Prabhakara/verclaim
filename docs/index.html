@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="en">
+<head>
+<base href="/verclaim/">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>verclaim — every place your repository declares a Node, Python or Go version, in one table</title>
+<meta name="description" content="Find every file in a repository that declares a version of Node.js, Python or Go, normalised into one table, each row stated against one declaration per group. Floating tags and workflow expressions are reported as undecided, never guessed. Offline, no registry lookup.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="verclaim — every version your repository declares, in one table">
+<meta property="og:description" content="Node, Python and Go in one offline binary. Identical declarations collapse to one row; anything that cannot be resolved is its own class with the reason.">
+<meta property="og:url" content="https://sreenivas-sadhu-prabhakara.github.io/verclaim/">
+<meta property="og:image" content="https://sreenivas-sadhu-prabhakara.github.io/verclaim/icons/Icon-512.png">
+<link rel="icon" type="image/png" href="favicon.png">
+<style>
+  :root{
+    --bg:#f2f5f4; --card:#ffffff; --ink:#16201f; --muted:#52605e;
+    --brand:#0b5c55; --brand-ink:#0a4f49; --line:#d7e0de; --accent:#edf1f0;
+  }
+  @media (prefers-color-scheme:dark){
+    :root{ --bg:#111817; --card:#1a2322; --ink:#e9efee; --muted:#aebcb9;
+           --brand:#6fd2c2; --brand-ink:#9eddd2; --line:#2a3634; --accent:#0e1615; }
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{background:var(--bg); color:var(--ink);
+       font:16px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+       font-variant-numeric:tabular-nums}
+  .wrap{max-width:62rem; margin:0 auto; padding:0 1.25rem}
+  header{padding:4rem 0 1rem; text-align:center}
+  h1{font-size:2.6rem; line-height:1.15; letter-spacing:-.02em; margin:.2em 0 .25em}
+  h2{font-size:1.5rem; margin:2.5rem 0 .6rem}
+  h3{font-size:1.05rem; margin:1.4rem 0 .3rem}
+  .eyebrow{color:var(--brand); font-weight:700; letter-spacing:.09em;
+           text-transform:uppercase; font-size:.8rem}
+  .tag{color:var(--muted); font-size:1.15rem; max-width:44rem; margin:.5rem auto 0}
+  .demo{background:var(--card); border:1px solid var(--line); border-radius:1rem;
+        padding:.75rem; margin:2rem 0 .5rem}
+  #flutter-app{position:relative; width:100%; height:78vh; min-height:34rem;
+               border-radius:.7rem; overflow:hidden; background:var(--bg)}
+  .demo-note{color:var(--muted); font-size:.9rem; text-align:center; margin:.6rem 0 0}
+  .cols{display:grid; grid-template-columns:1fr 1fr; gap:1.5rem; margin:1.5rem 0}
+  @media (max-width:52rem){ .cols{grid-template-columns:1fr} h1{font-size:2rem} }
+  .card{background:var(--card); border:1px solid var(--line);
+        border-radius:.8rem; padding:1.1rem 1.3rem}
+  code{background:var(--accent); padding:.1rem .35rem; border-radius:.25rem;
+       font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace; font-size:.9em}
+  pre{background:var(--accent); border:1px solid var(--line); border-radius:.6rem;
+      padding:.9rem 1rem; overflow-x:auto;
+      font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace; font-size:.85rem; line-height:1.55}
+  table{border-collapse:collapse; width:100%; font-size:.95rem}
+  th,td{border-bottom:1px solid var(--line); padding:.4rem .5rem; text-align:left; vertical-align:top}
+  td.n,th.n{text-align:right; white-space:nowrap}
+  ul{padding-left:1.15rem}
+  li{margin:.45rem 0}
+  a{color:var(--brand)}
+  .faq dt{font-weight:650; margin-top:1.1rem}
+  .faq dd{margin:.3rem 0 0; color:var(--muted)}
+  footer{color:var(--muted); font-size:.88rem; text-align:center;
+         padding:3rem 0 4rem; border-top:1px solid var(--line); margin-top:3rem}
+</style>
+</head>
+<body>
+
+<div class="wrap">
+
+  <header>
+    <div class="eyebrow">verclaim</div>
+    <h1>Every place your repository declares a version, in one table</h1>
+    <p class="tag">Node.js, Python and Go, in one offline binary. Each row is
+    stated against one declaration per group, identical declarations collapse
+    into one row with a file count, and anything that cannot be resolved from
+    the files is its own class with the reason.</p>
+  </header>
+
+  <div class="demo">
+    <div id="flutter-app"></div>
+  </div>
+  <p class="demo-note">This is the whole tool, running in your browser with
+  nothing behind it. The census it starts with is made up and marked SAMPLE;
+  edits you make here are thrown away when you reload, and nothing you paste
+  leaves the page.</p>
+
+  <div class="cols">
+    <div class="card">
+      <h2>What it does</h2>
+      <ul>
+        <li>Finds every file that declares a runtime version — dotfiles, manifests, container images, workflow steps, tool pins — and puts them in one table.</li>
+        <li>Turns each declaration into a set of versions, so "do these agree" is a question with an exact answer you can check.</li>
+        <li>Compares only what may be compared: a promised range and a base-image tag are different assertions, and equating them invents conflicts.</li>
+        <li>Names what it cannot decide. A moving tag, an untagged image, a digest and every workflow expression are reported as undecided, with the reason.</li>
+        <li>Says, on every row, what that row does <em>not</em> settle.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h2>What it is</h2>
+      <p>One Go program with two ways to run it. Point it at a directory and it
+      prints the table; start it with none and it serves a JSON API on
+      localhost. Both read the same catalogue, out of one SQLite file it makes
+      for you.</p>
+      <p>The catalogue is the product, and it is yours. Re-classify a place,
+      re-rank which file is authoritative, or switch one off, and no later
+      version of this program will put it back.</p>
+    </div>
+  </div>
+
+  <h2>A worked example</h2>
+  <p>A repository whose <code>.nvmrc</code> says one thing and whose
+  <code>engines.node</code> says another. Here is part of what the command line
+  prints:</p>
+  <pre>$ verclaim .
+
+node — anchor .nvmrc:1 = 20.11.1 up to 20.11.2 (NODE-NVMRC, dev pin)
+.nvmrc:1: agreed     NODE-NVMRC  20.11.1 up to 20.11.2  (dev pin)
+package.json:6: conflict   NODE-ENGINES  &gt;= 22.0.0  (consumer claim)
+        | engines.node: &gt;=22
+        excludes: this site allows &gt;= 22.0.0 and the anchor declares
+                  20.11.1 up to 20.11.2; the two sets share no version
+        leaves open: It is a claim made to whoever installs this package.
+                     Whether anything ever tested the oldest version in the
+                     range is a different question.
+Dockerfile:2: undecided  NODE-DOCKER-IMAGE  not resolvable  (build fact)
+        | FROM node: lts-alpine
+        undecided: the value reads "lts-alpine", and that is a name that
+                   moves, so it is not a version
+
+coverage: Node.js: declared range &gt;= 22.0.0; 0 of 2 build-fact sites could be
+resolved, so none of them is known to execute any of it.</pre>
+  <p>The whole of that repository, all twelve rows, the interval arithmetic
+  behind them, and where every figure comes from are written out on the
+  companion page: <a href="https://sreenivas-sadhu-prabhakara.github.io/verclaim-explained/">verclaim, explained</a>.</p>
+
+  <h2>The four levels</h2>
+  <p>A census is mostly not conflicts. The level that fires rarely is level one,
+  and that is deliberate.</p>
+  <table>
+    <tr><th class="n">Level</th><th>Meaning</th></tr>
+    <tr><td class="n">1</td><td>two comparable declarations that cannot both hold</td></tr>
+    <tr><td class="n">2</td><td>two comparable declarations that disagree and can both hold</td></tr>
+    <tr><td class="n">3</td><td>a declaration whose value cannot be resolved from the files</td></tr>
+    <tr><td class="n">4</td><td>a declaration that agrees with its group's anchor</td></tr>
+  </table>
+
+  <h2>The five kinds</h2>
+  <p>Every place in the catalogue is one of five kinds, and the kind decides
+  what it may be compared with.</p>
+  <table>
+    <tr><th>Kind</th><th>Example</th></tr>
+    <tr><td>dev pin</td><td><code>.nvmrc</code>, <code>.python-version</code>, a <code>.tool-versions</code> line</td></tr>
+    <tr><td>build fact</td><td>a <code>FROM node:</code> tag, a <code>setup-go</code> step</td></tr>
+    <tr><td>consumer claim</td><td><code>engines.node</code>, <code>requires-python</code></td></tr>
+    <tr><td>language minimum</td><td>the <code>go</code> directive in <code>go.mod</code></td></tr>
+    <tr><td>toolchain pin</td><td><code>packageManager</code>, <code>toolchain go1.25.13</code></td></tr>
+  </table>
+
+  <h2 id="faq">Questions</h2>
+  <dl class="faq">
+    <dt>Does it need an internet connection?</dt>
+    <dd>No. The program runs on your own machine and reads its catalogue out of
+    its own database. It makes no request to any registry and does not know
+    which versions exist. This page is the only part that is on the web, and it
+    makes no request of its own once it has loaded.</dd>
+
+    <dt>What does it do with a tag like <code>lts/*</code>?</dt>
+    <dd>It reports it as undecided, with the reason, and compares it with
+    nothing. The same goes for <code>latest</code>, an image with no tag, a
+    digest pin, a shell variable and every <code>${{ }}</code> expression. On a
+    repository built out of reusable workflows that can be most of the CI
+    sites, and hiding it would be the thing this tool exists not to do.</dd>
+
+    <dt>Will it tell me what Node my build actually uses?</dt>
+    <dd>No. It tells you what every file in your repository declares, and where
+    those declarations disagree. Which one your build obeys depends on which
+    tool reads which file, and that is not in the repository.</dd>
+
+    <dt>Why does it not just compare everything with everything?</dt>
+    <dd>Because a promised range and a container tag are different assertions.
+    Comparing them as though they were the same question produces conflicts
+    that are not there, and a checker that cries wolf gets switched off.</dd>
+
+    <dt>Will an update overwrite the catalogue I have edited?</dt>
+    <dd>No. Every entry arrives marked as shipped, and the moment you change one
+    it is marked as yours. A later version can correct an entry you never
+    touched, and will leave alone anything you chose.</dd>
+
+    <dt>Can I use it in a script?</dt>
+    <dd>Yes. Give it a directory and it prints one line per row in the shape
+    editors already understand, then exits 0 when every resolved row agrees with
+    its anchor and 1 when something disagrees. An undecided row does not change
+    the exit status: that is the program saying it does not know.</dd>
+  </dl>
+
+  <h2>Honest limits</h2>
+  <ul data-section="limits">
+<li>verclaim reads the files you give it and says what each one declares. It cannot tell you which declaration your build actually obeys.</li>
+<li>It resolves a version only where the text is a version. A moving tag, an untagged image, a digest and every workflow expression are reported as undecided with the reason, and nothing here guesses what they will resolve to.</li>
+<li>It reads a GitHub Actions workflow with a line scanner and not a YAML parser, so an input written as a block scalar, or nested somewhere the scanner does not follow, is not seen at all.</li>
+<li>It knows the file shapes in its own catalogue and no others, so a repository it finds nothing in is one it read nothing out of, not one that has nothing to find.</li>
+<li>It makes no request to any network. It does not know which versions exist, which are still supported, or which one is newest.</li>
+<li>It does not implement the whole of semantic versioning: a pre-release suffix is dropped and the release part kept, so two pre-releases of one version are not put in order.</li>
+<li>It changes nothing. There is no fix, no rewrite and no pull request: it reads the files and tells you, and the editing is yours.</li>
+<li>Your bundles and your kept censuses live in one SQLite file on your own machine. Nothing here copies it anywhere, so copying that file is your job.</li>
+  </ul>
+
+  <footer>
+    verclaim. Free, MIT-licensed, and run by you on your own machine.
+  </footer>
+
+</div>
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "verclaim",
+  "applicationCategory": "DeveloperApplication",
+  "operatingSystem": "macOS, Linux, Windows",
+  "url": "https://sreenivas-sadhu-prabhakara.github.io/verclaim/",
+  "description": "Find every file in a repository that declares a version of Node.js, Python or Go, normalised into one table, each row stated against one declaration per group.",
+  "license": "https://opensource.org/licenses/MIT",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+}
+</script>
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {
+      "@type": "Question",
+      "name": "Does it need an internet connection?",
+      "acceptedAnswer": { "@type": "Answer", "text": "No. The program runs on your own machine and reads its catalogue out of its own database. It makes no request to any registry and does not know which versions exist. This page is the only part that is on the web, and it makes no request of its own once it has loaded." }
+    },
+    {
+      "@type": "Question",
+      "name": "What does it do with a tag like lts/*?",
+      "acceptedAnswer": { "@type": "Answer", "text": "It reports it as undecided, with the reason, and compares it with nothing. The same goes for latest, an image with no tag, a digest pin, a shell variable and every workflow expression. On a repository built out of reusable workflows that can be most of the CI sites, and hiding it would be the thing this tool exists not to do." }
+    },
+    {
+      "@type": "Question",
+      "name": "Will it tell me what Node my build actually uses?",
+      "acceptedAnswer": { "@type": "Answer", "text": "No. It tells you what every file in your repository declares, and where those declarations disagree. Which one your build obeys depends on which tool reads which file, and that is not in the repository." }
+    },
+    {
+      "@type": "Question",
+      "name": "Why does it not just compare everything with everything?",
+      "acceptedAnswer": { "@type": "Answer", "text": "Because a promised range and a container tag are different assertions. Comparing them as though they were the same question produces conflicts that are not there, and a checker that cries wolf gets switched off." }
+    },
+    {
+      "@type": "Question",
+      "name": "Will an update overwrite the catalogue I have edited?",
+      "acceptedAnswer": { "@type": "Answer", "text": "No. Every entry arrives marked as shipped, and the moment you change one it is marked as yours. A later version can correct an entry you never touched, and will leave alone anything you chose." }
+    },
+    {
+      "@type": "Question",
+      "name": "Can I use it in a script?",
+      "acceptedAnswer": { "@type": "Answer", "text": "Yes. Give it a directory and it prints one line per row in the shape editors already understand, then exits 0 when every resolved row agrees with its anchor and 1 when something disagrees. An undecided row does not change the exit status: that is the program saying it does not know." }
+    }
+  ]
+}
+</script>
+
+<script src="flutter.js" defer></script>
+<script>
+  if (!window._flutter) { window._flutter = {}; }
+  _flutter.buildConfig = {"engineRevision":"c416acfeb8126e097f758c664aaa3da929e27da0","builds":[{"compileTarget":"dart2js","renderer":"canvaskit","mainJsPath":"main.dart.js"},{}],"useLocalCanvasKit":true};
+</script>
+<script>
+  // The loader needs _flutter.buildConfig, which only the generated
+  // flutter_bootstrap.js carries. scripts/build-web.sh lifts it out of that file
+  // and writes it into the placeholder above; without that step this page would
+  // load and show nothing but the text.
+  window.addEventListener('load', function () {
+    window._flutter.loader.load({
+      config: {
+        hostElement: document.querySelector('#flutter-app'),
+        canvasKitBaseUrl: "canvaskit/",
+        fontFallbackBaseUrl: "fonts/"
+      }
+    });
+  });
+</script>
+
+</body>
+</html>

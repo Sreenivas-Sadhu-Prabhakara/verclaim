@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>verclaim, explained — how a repository's version declarations are read and compared</title>
+<meta name="description" content="How verclaim finds every place a repository declares a version of Node.js, Python or Go, how it turns each one into a set of versions, what it compares with what, and what it refuses to decide. Written out in full, with a worked example you can follow on paper.">
+<style>
+  :root{
+    --bg:#f2f5f4; --card:#ffffff; --ink:#16201f; --muted:#52605e;
+    --brand:#0b5c55; --line:#d7e0de; --code:#edf1f0; --gutter:#55625f;
+    --flag:#7a4600;
+  }
+  @media (prefers-color-scheme:dark){
+    :root{ --bg:#111817; --card:#1a2322; --ink:#e9efee; --muted:#aebcb9;
+           --brand:#6fd2c2; --line:#2a3634; --code:#0e1615; --gutter:#a5b3b0;
+           --flag:#efbe86; }
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{background:var(--bg); color:var(--ink);
+       font:16px/1.65 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+       font-variant-numeric:tabular-nums}
+  .wrap{max-width:52rem; margin:0 auto; padding:0 1.25rem 5rem}
+  header{padding:3.5rem 0 1rem}
+  h1{font-size:2.2rem; line-height:1.15; letter-spacing:-.02em; margin:.2em 0 .3em}
+  h2{font-size:1.4rem; margin:2.8rem 0 .5rem; border-top:1px solid var(--line); padding-top:1.6rem}
+  h3{font-size:1.05rem; margin:1.6rem 0 .3rem}
+  .lede{color:var(--muted); font-size:1.1rem}
+  section{margin:0}
+  pre{background:var(--code); border:1px solid var(--line); border-radius:.6rem;
+      padding:.9rem 1rem; overflow-x:auto;
+      font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace; font-size:.85rem; line-height:1.55}
+  pre .g{color:var(--gutter)}
+  code{background:var(--code); padding:.1rem .35rem; border-radius:.25rem;
+       font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace; font-size:.9em}
+  table{border-collapse:collapse; width:49.5rem; max-width:100%; font-size:.95rem; margin:.8rem 0}
+  th,td{border-bottom:1px solid var(--line); padding:.45rem .5rem; text-align:left; vertical-align:top}
+  td.n,th.n{text-align:right; white-space:nowrap}
+  blockquote{margin:.6rem 0; padding:.5rem .9rem; border-left:3px solid var(--brand);
+             color:var(--ink); background:var(--card)}
+  .prov{display:inline-block; font-size:.72rem; font-weight:700; letter-spacing:.04em;
+        text-transform:uppercase; border:1px solid currentColor; border-radius:999px;
+        padding:.05rem .45rem; vertical-align:.08em}
+  [data-prov]{font-weight:600}
+  ul{padding-left:1.15rem}
+  li{margin:.45rem 0}
+  a{color:var(--brand)}
+  footer{color:var(--muted); font-size:.88rem; padding:2.5rem 0 0;
+         border-top:1px solid var(--line); margin-top:3rem}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>verclaim, explained</h1>
+  <p class="lede">What it looks at, how it turns a declaration into a set of
+  versions, what it compares with what, what it refuses to decide, and where
+  every number on this page comes from. Written out in full so you can check it
+  on paper.</p>
+</header>
+
+<!-- 1. the problem, in the vocabulary of the people who have it -------------->
+<section data-section="problem">
+<h2>The problem</h2>
+
+<p>A repository does not have <em>a</em> version of Node. It has a
+<code>.nvmrc</code>, an <code>engines.node</code> range, a base image in a
+<code>Dockerfile</code>, a <code>setup-node</code> step in a workflow, and a
+<code>packageManager</code> pin — and each of those is written by a different
+person at a different time, for a different reason. Nothing in the repository
+puts them side by side, so nobody ever reads them together.</p>
+
+<p>Here is the sample repository this page works through. It is
+<span data-prov="own">9 files</span> long and it was made up for this page:</p>
+
+<pre data-prov="own"><span class="g">.nvmrc</span>                     20.11.1
+<span class="g">.python-version</span>            3.12.4
+<span class="g">package.json</span>               "packageManager": "pnpm@10.28.1"
+                           "engines": { "node": "&gt;=22" }
+<span class="g">web/package.json</span>           "packageManager": "pnpm@9.14.2"
+<span class="g">Dockerfile</span>                 FROM node:lts-alpine AS build
+<span class="g">.github/workflows/ci.yml</span>   node-version: ${{ matrix.node }}
+                           python-version: "3.12"
+                           go-version: 1.25.1
+<span class="g">go.mod</span>                     go 1.25.0
+                           toolchain go1.25.13
+<span class="g">tools/go.mod</span>               go 1.25.0
+<span class="g">pyproject.toml</span>             requires-python = "&gt;=3.10"</pre>
+
+<p>Read the first two lines of <code>package.json</code> against
+<code>.nvmrc</code>. The package tells whoever installs it that it needs Node
+<span data-prov="own">22</span> or newer. The machine it is developed on is told
+to use <span data-prov="own">20.11.1</span>. Both cannot be true of the same
+software, and the two lines are four files apart.</p>
+
+<p>That is one of <span data-prov="own">12 rows</span> below. The other eleven
+are not conflicts, and that is the point: what a repository mostly has is
+declarations that differ without contradicting, and declarations nothing can
+resolve at all. verclaim puts all of them in one table, states each one against
+one declaration per group, and says which of the three it is.</p>
+</section>
+
+<!-- 2. the math, in full ---------------------------------------------------->
+<section data-section="math">
+<h2>How the comparison is done, in full</h2>
+
+<p>There is arithmetic here and you can check it on paper. Every declaration
+becomes a set of versions, and every question this app answers is a question
+about two sets.</p>
+
+<h3>Step 1 — find the declarations</h3>
+<p>A file is read only if its name is one the catalogue knows:
+<code>.nvmrc</code>, <code>package.json</code>, <code>go.mod</code>,
+<code>pyproject.toml</code>, a <code>Dockerfile</code>, a workflow under
+<code>.github/workflows/</code>, and the rest of the
+<span data-repro="catalogue:total" data-prov="own">26</span> entries the
+catalogue ships. Each declaration is kept with the physical line it sits on, so
+every row points at a place you can open.</p>
+
+<h3>Step 2 — turn the text into a set of versions</h3>
+<p>Every version is three whole numbers. Every declaration becomes a list of
+half-open intervals over them, written here as <code>lo up to hi</code>, where
+<code>lo</code> is included and <code>hi</code> is not. Half-open, because every
+form people write is naturally half-open:</p>
+
+<table>
+  <tr><th>Written</th><th>The set it declares</th><th>Why</th></tr>
+  <tr><td><code>20.11.1</code></td><td><span data-prov="own">20.11.1 up to 20.11.2</span></td><td>three parts given, so one patch wide</td></tr>
+  <tr><td><code>3.12</code></td><td><span data-prov="own">3.12.0 up to 3.13.0</span></td><td>two parts given, so the whole minor</td></tr>
+  <tr><td><code>20</code></td><td><span data-prov="own">20.0.0 up to 21.0.0</span></td><td>one part given, so the whole major</td></tr>
+  <tr><td><code>1.25.x</code></td><td><span data-prov="own">1.25.0 up to 1.26.0</span></td><td>a wildcard ends the version</td></tr>
+  <tr><td><code>&gt;=22</code></td><td><span data-prov="own">22.0.0 and upwards</span></td><td>open above</td></tr>
+  <tr><td><code>^20.1.0</code></td><td><span data-prov="own">20.1.0 up to 21.0.0</span></td><td>up to the next left-most non-zero part</td></tr>
+  <tr><td><code>~=3.11</code></td><td><span data-prov="own">3.11.0 up to 4.0.0</span></td><td>Python's compatible-release operator</td></tr>
+  <tr><td><code>[18, 20, 22]</code></td><td>three intervals, unioned</td><td>a matrix is a set, so its commas are a union</td></tr>
+  <tr><td><code>&gt;=3.9,&lt;4</code></td><td><span data-prov="own">3.9.0 up to 4.0.0</span></td><td>a comma outside brackets is an intersection</td></tr>
+</table>
+
+<p>Two intervals that touch are merged, so
+<span data-prov="own">20.0.0 up to 21.0.0</span> and
+<span data-prov="own">21.0.0 up to 22.0.0</span> become one interval. That
+matters: two declarations that hold the same versions have to compare equal, or
+"agrees" would depend on how somebody chose to type it.</p>
+
+<h3>Step 3 — decide what may be compared with what</h3>
+<p>This is the step that stops the whole thing inventing conflicts. Every
+catalogue entry carries a <em>kind</em>, and a kind belongs to a class:</p>
+
+<table>
+  <tr><th>Kind</th><th>Class</th><th>Example</th></tr>
+  <tr><td>dev pin</td><td>concrete</td><td>the version in <code>.nvmrc</code></td></tr>
+  <tr><td>build fact</td><td>concrete</td><td>a base image tag, a CI step's input</td></tr>
+  <tr><td>consumer claim</td><td>declared range</td><td><code>engines.node</code>, <code>requires-python</code></td></tr>
+  <tr><td>language minimum</td><td>declared range</td><td>the <code>go</code> directive in <code>go.mod</code></td></tr>
+  <tr><td>toolchain pin</td><td>a named tool</td><td><code>packageManager</code>, <code>toolchain go1.25.13</code></td></tr>
+</table>
+
+<p>A toolchain pin is compared only with a pin of the <em>same tool</em>: a
+<code>pnpm</code> pin and a <code>yarn</code> pin are not two answers to one
+question. Everything else is compared inside its ecosystem.</p>
+
+<p>A language minimum is read as a floor. <code>go 1.25.0</code> declares
+<span data-prov="own">1.25.0 and upwards</span>, not exactly
+<span data-prov="own">1.25.0</span>. Reading it as an exact version would make
+every repository whose CI runs a later patch look broken, which is the false
+answer this whole design exists to avoid.</p>
+
+<h3>Step 4 — pick one anchor per group</h3>
+<p>A version on its own says nothing, so every row is stated against one
+declaration. The anchor is the resolvable declaration with the lowest rank in
+its group, and a concrete version always outranks a declared range whatever the
+ranks say. The ranks are in the catalogue and you can change them.</p>
+
+<h3>Step 5 — state each row against the anchor</h3>
+<p>Take the anchor's set <code>A</code> and the row's set <code>R</code>:</p>
+<ul>
+  <li>If the text could not be resolved at all, the row is <strong>undecided</strong>, with the reason. Nothing is compared.</li>
+  <li>If <code>A</code> and <code>R</code> hold the same versions, the row <strong>agrees</strong>.</li>
+  <li>If both are concrete, or both pin the same tool, and they differ, the row is <strong>drift</strong>. Both can hold at once — a matrix runs several versions on purpose.</li>
+  <li>If one is concrete and the other a declared range, and the concrete one sits entirely inside the range, the range <strong>admits</strong> it.</li>
+  <li>If <code>A ∩ R</code> is empty and one of them is a declared range, the row <strong>cannot both hold</strong>. This is the rare one.</li>
+  <li>Anything else overlapping is <strong>drift</strong>.</li>
+</ul>
+
+<h3>The worked example</h3>
+<p>Running the nine files above through those five steps gives
+<span data-repro="census:DEMO-0001:rows" data-prov="own">12</span> rows over
+<span data-repro="census:DEMO-0001:files" data-prov="own">9</span> files,
+checked against
+<span data-repro="catalogue:active" data-prov="own">26</span> active entries.
+Of those rows,
+<span data-repro="census:DEMO-0001:contradictions" data-prov="own">1</span>
+cannot both hold,
+<span data-repro="census:DEMO-0001:drift" data-prov="own">2</span>
+disagree with their anchor, and
+<span data-repro="census:DEMO-0001:undecided" data-prov="own">2</span> could not
+be resolved at all. Here is the whole table:</p>
+
+<table>
+  <tr><th>Where</th><th>Entry</th><th>Resolves to</th><th>Against its anchor</th></tr>
+  <tr>
+    <td><code data-repro="census:DEMO-0001:r1:at">.nvmrc:1</code></td>
+    <td><code data-repro="census:DEMO-0001:r1:site">NODE-NVMRC</code></td>
+    <td><span data-repro="census:DEMO-0001:r1:normalised" data-prov="own">20.11.1 up to 20.11.2</span></td>
+    <td>the anchor</td>
+  </tr>
+  <tr>
+    <td><code data-repro="census:DEMO-0001:r2:at">package.json:6</code></td>
+    <td><code data-repro="census:DEMO-0001:r2:site">NODE-ENGINES</code></td>
+    <td><span data-repro="census:DEMO-0001:r2:normalised" data-prov="own">&gt;= 22.0.0</span></td>
+    <td><strong data-repro="census:DEMO-0001:r2:relation">excludes</strong> it</td>
+  </tr>
+  <tr>
+    <td><code data-repro="census:DEMO-0001:r3:at">Dockerfile:2</code></td>
+    <td><code data-repro="census:DEMO-0001:r3:site">NODE-DOCKER-IMAGE</code></td>
+    <td><em data-repro="census:DEMO-0001:r3:reason">floating-tag</em></td>
+    <td>undecided</td>
+  </tr>
+  <tr>
+    <td><code data-repro="census:DEMO-0001:r4:at">.github/workflows/ci.yml:7</code></td>
+    <td><code data-repro="census:DEMO-0001:r4:site">NODE-WORKFLOW</code></td>
+    <td><em data-repro="census:DEMO-0001:r4:reason">ci-expression</em></td>
+    <td>undecided</td>
+  </tr>
+  <tr>
+    <td><code data-repro="census:DEMO-0001:r5:at">package.json:4</code></td>
+    <td><code data-repro="census:DEMO-0001:r5:site">NODE-PACKAGE-MANAGER</code></td>
+    <td><span data-repro="census:DEMO-0001:r5:normalised" data-prov="own">10.28.1 up to 10.28.2</span></td>
+    <td>the anchor for pnpm</td>
+  </tr>
+  <tr>
+    <td><code data-repro="census:DEMO-0001:r6:at">web/package.json:3</code></td>
+    <td><code data-repro="census:DEMO-0001:r6:site">NODE-PACKAGE-MANAGER</code></td>
+    <td><span data-repro="census:DEMO-0001:r6:normalised" data-prov="own">9.14.2 up to 9.14.3</span></td>
+    <td><strong data-repro="census:DEMO-0001:r6:relation">differs</strong></td>
+  </tr>
+  <tr>
+    <td><code data-repro="census:DEMO-0001:r7:at">.python-version:1</code></td>
+    <td><code data-repro="census:DEMO-0001:r7:site">PY-VERSION-FILE</code></td>
+    <td><span data-repro="census:DEMO-0001:r7:normalised" data-prov="own">3.12.4 up to 3.12.5</span></td>
+    <td>the anchor</td>
+  </tr>
+  <tr>
+    <td><code data-repro="census:DEMO-0001:r8:at">.github/workflows/ci.yml:10</code></td>
+    <td><code data-repro="census:DEMO-0001:r8:site">PY-WORKFLOW</code></td>
+    <td><span data-repro="census:DEMO-0001:r8:normalised" data-prov="own">3.12.0 up to 3.13.0</span></td>
+    <td><strong data-repro="census:DEMO-0001:r8:relation">differs</strong></td>
+  </tr>
+  <tr>
+    <td><code data-repro="census:DEMO-0001:r9:at">pyproject.toml:3</code></td>
+    <td><code data-repro="census:DEMO-0001:r9:site">PY-REQUIRES-PYTHON</code></td>
+    <td><span data-repro="census:DEMO-0001:r9:normalised" data-prov="own">&gt;= 3.10.0</span></td>
+    <td><strong data-repro="census:DEMO-0001:r9:relation">admits</strong> it</td>
+  </tr>
+  <tr>
+    <td><code data-repro="census:DEMO-0001:r10:at">.github/workflows/ci.yml:13</code></td>
+    <td><code data-repro="census:DEMO-0001:r10:site">GO-WORKFLOW</code></td>
+    <td><span data-repro="census:DEMO-0001:r10:normalised" data-prov="own">1.25.1 up to 1.25.2</span></td>
+    <td>the anchor</td>
+  </tr>
+  <tr>
+    <td><code data-repro="census:DEMO-0001:r11:at">go.mod:3</code></td>
+    <td><code data-repro="census:DEMO-0001:r11:site">GO-MOD-LANGUAGE</code></td>
+    <td><span data-repro="census:DEMO-0001:r11:normalised" data-prov="own">&gt;= 1.25.0</span></td>
+    <td>admits it, in <span data-repro="census:DEMO-0001:r11:files" data-prov="own">2</span> files</td>
+  </tr>
+  <tr>
+    <td><code data-repro="census:DEMO-0001:r12:at">go.mod:5</code></td>
+    <td><code data-repro="census:DEMO-0001:r12:site">GO-MOD-TOOLCHAIN</code></td>
+    <td><span data-repro="census:DEMO-0001:r12:normalised" data-prov="own">1.25.13 up to 1.25.14</span></td>
+    <td>the anchor for the Go toolchain</td>
+  </tr>
+</table>
+
+<h3>Row 2, on paper</h3>
+<p>The anchor is <code>.nvmrc</code>, which reads <code>20.11.1</code>, so
+<code>A</code> is <span data-prov="own">20.11.1 up to 20.11.2</span>. Row 2 is
+<code>engines.node</code>, which reads <code>&gt;=22</code>, so <code>R</code>
+is <span data-prov="own">22.0.0 and upwards</span>. Their intersection starts at
+the larger lower bound and ends at the smaller upper bound: it starts at
+<span data-prov="own">22.0.0</span> and ends at
+<span data-prov="own">20.11.2</span>, which is empty. One of the two is a
+declared range, so this is the level that says the two cannot both hold. The
+other eleven rows are not that.</p>
+
+<h3>What collapses, and what does not</h3>
+<p>Row 11 was written in two files — <code>go.mod</code> and
+<code>tools/go.mod</code> — and both say <code>go 1.25.0</code>, so it is one
+row with a count of <span data-prov="own">2 files</span>. A repository with
+forty-five identical <code>go.mod</code> lines is still one row. Two files that
+say <code>1.25.0</code> and <code>1.25</code> do <em>not</em> collapse: they are
+two pieces of text somebody has to maintain, and they resolve to different
+sets.</p>
+
+<h3>Coverage: one line per ecosystem, and no more</h3>
+<p>Under the table, one sentence per ecosystem says how many of the things that
+actually execute a version fall inside what the repository declares it supports.
+For the sample above, the Node line reads: declared range
+<span data-prov="own">22.0.0 and upwards</span>; 0 of
+<span data-prov="own">2 build-fact</span> sites could be resolved, so none of
+them is known to execute any of it. A site nothing could resolve is
+<em>not</em> counted as a site that fell outside the range — those are different
+facts, and folding them together would report a blind spot as a result.</p>
+</section>
+
+<!-- 3. provenance, per number ----------------------------------------------->
+<section data-section="provenance">
+<h2>Where every number on this page comes from</h2>
+
+<p>Two labels are used here, and every figure above carries exactly one of
+them.</p>
+
+<table>
+  <tr><th>Label</th><th>What it means</th></tr>
+  <tr>
+    <td><span class="prov">your own data</span></td>
+    <td>A number that comes out of the files you gave it: a line number, a
+    resolved interval, a count of rows. It is true of your repository and of
+    nothing else.</td>
+  </tr>
+  <tr>
+    <td><span class="prov">editable default, uncited</span></td>
+    <td>A figure this app ships, drawn from nothing, which you can change.
+    Every catalogue entry and every setting is one of these.</td>
+  </tr>
+</table>
+
+<h3>The third label is not used, and that is deliberate</h3>
+<p>Nothing in this app is labelled <em>cited source</em>, because nothing in it
+quotes one. The catalogue could have carried a sentence from each ecosystem's
+documentation beside each entry — but a quotation this app cannot show you next
+to the claim is a quotation you would have to take on trust, and a citation
+nobody can check is worse than none at all. So the catalogue carries three
+things you can check yourself instead: the file shape and the place inside it,
+which you verify by opening the file; a classification, which you can disagree
+with and change; and a plain statement of what a row read out of that place does
+not settle.</p>
+
+<h3>The anchor ranks are a judgement</h3>
+<p>The ranks decide which declaration the rest of a group is stated against.
+They are one opinion about which file in a repository is authoritative, and they
+ship as editable defaults with no source. A team whose real authority is the
+<code>Dockerfile</code> changes one number and every row restates itself. For
+example, <code>NODE-NVMRC</code> ships at rank
+<span data-repro="site:NODE-NVMRC:rank" data-prov="default">10</span> and
+<code>NODE-DOCKER-IMAGE</code> at rank
+<span data-repro="site:NODE-DOCKER-IMAGE:rank" data-prov="default">30</span>,
+which is why <code>.nvmrc</code> is the anchor above and the image is not.</p>
+
+<h3>The four settings</h3>
+<p>These are not drawn from anywhere and are not presented as if they were. They
+keep a census readable and bound how much text this app will hold, they can all
+be changed, and changing one marks it as yours for good.</p>
+<table>
+  <tr><th>Setting</th><th class="n">Ships at</th><th>What it does</th></tr>
+  <tr>
+    <td>Largest file it will read</td>
+    <td class="n"><span data-repro="setting:max_file_bytes:value" data-prov="default">400000</span></td>
+    <td>A file over this is not read, and the census names it rather than reporting nothing about it.</td>
+  </tr>
+  <tr>
+    <td>Most files one census reads</td>
+    <td class="n"><span data-repro="setting:max_files_per_census:value" data-prov="default">400</span></td>
+    <td>Beyond this the census stops reading and says how many it left.</td>
+  </tr>
+  <tr>
+    <td>Most rows one census carries</td>
+    <td class="n"><span data-repro="setting:max_rows_per_census:value" data-prov="default">500</span></td>
+    <td>A longer table is cut, and the census says it was cut. A short table shown as a whole one would be worse than no table.</td>
+  </tr>
+  <tr>
+    <td>Characters of a declaration quoted back</td>
+    <td class="n"><span data-repro="setting:excerpt_chars:value" data-prov="default">120</span></td>
+    <td>How much of a declaration is shown beside the row.</td>
+  </tr>
+</table>
+
+<h3>What happens when a better default ships</h3>
+<p>Every catalogue entry arrives marked as shipped. Change its kind, its rank,
+or switch it off, and that row is marked as yours, permanently. A later version
+of this program can correct an entry you never touched, and will never overwrite
+one you chose. Nothing anywhere puts a row back under its control.</p>
+<p>A census you have kept is a snapshot as well: it holds the bundle it was made
+from and the words the catalogue had on the day, so editing the catalogue
+changes what the next census says and never what an old one said.</p>
+</section>
+
+<!-- 4. honest limits -------------------------------------------------------->
+<section>
+<h2>Honest limits</h2>
+<ul data-section="limits">
+<li>verclaim reads the files you give it and says what each one declares. It cannot tell you which declaration your build actually obeys.</li>
+<li>It resolves a version only where the text is a version. A moving tag, an untagged image, a digest and every workflow expression are reported as undecided with the reason, and nothing here guesses what they will resolve to.</li>
+<li>It reads a GitHub Actions workflow with a line scanner and not a YAML parser, so an input written as a block scalar, or nested somewhere the scanner does not follow, is not seen at all.</li>
+<li>It knows the file shapes in its own catalogue and no others, so a repository it finds nothing in is one it read nothing out of, not one that has nothing to find.</li>
+<li>It makes no request to any network. It does not know which versions exist, which are still supported, or which one is newest.</li>
+<li>It does not implement the whole of semantic versioning: a pre-release suffix is dropped and the release part kept, so two pre-releases of one version are not put in order.</li>
+<li>It changes nothing. There is no fix, no rewrite and no pull request: it reads the files and tells you, and the editing is yours.</li>
+<li>Your bundles and your kept censuses live in one SQLite file on your own machine. Nothing here copies it anywhere, so copying that file is your job.</li>
+</ul>
+</section>
+
+<!-- 5. no leakage ----------------------------------------------------------->
+<section data-section="no-leak">
+<h2>What this page is, and is not</h2>
+
+<p>This page is a plain HTML file. It carries no script, loads no font, fetches
+no image and makes no request of any kind when you open it, so reading it tells
+nobody that you did. It reads the same with JavaScript switched off.</p>
+
+<p>There is no analytics on it, no tracker, no embed and no cookie. It links to
+one place: the program it describes. It does not link to anything else, it is
+not part of a collection, and there is nothing else of its kind to be counted
+against.</p>
+
+<p>The program it describes is the same: it serves its own interface from one
+binary on your own machine, over localhost, and everything it knows about where
+a version can be declared is compiled into it. There is no registry lookup, no
+call home, no update check and no account.</p>
+</section>
+
+<footer>
+  verclaim, explained. MIT-licensed, and run by you on your own machine.
+</footer>
+
+</div>
+</body>
+</html>
