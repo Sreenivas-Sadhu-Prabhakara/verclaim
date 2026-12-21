@@ -10,6 +10,29 @@
 /// same answers on the same input.
 library;
 
+/// The version grammar one declaration is written in.
+///
+/// It exists because `>3.9` does not mean the same thing in a package.json as
+/// it does in a pyproject.toml, and reading one with the other's rule is not a
+/// rounding difference: it is the difference between a contradiction and an
+/// agreement. npm rounds a partial version to the block it names, so `>18`
+/// excludes every 18.x; PEP 440 compares against the version as written padded
+/// with zeros, so `>3.9` excludes only 3.9.0 and admits 3.9.18. The detector
+/// that read the file knows which grammar the text is in and carries it on the
+/// RawSite; nothing here infers it from the value.
+///
+/// The default, and the one npm, Docker tags, .nvmrc, .tool-versions and
+/// go.mod are read with: a version written to fewer than three parts names the
+/// whole block it starts, and an operator applies to that block.
+const String grammarBlock = '';
+
+/// Python's specifier grammar, used for requires-python in pyproject.toml and
+/// python_requires in setup.cfg. A comparison is against the written version
+/// padded with zeros, `==3.9` is exactly 3.9.0 and `==3.9.*` is the block, and
+/// an operator PEP 440 does not define -- npm's `^` and `~` -- is not read at
+/// all rather than read as npm's.
+const String grammarPep440 = 'pep440';
+
 /// The version every open-ended interval ends at. It is a real value rather
 /// than a flag so that every comparison below is an ordinary three-integer
 /// comparison with no special case to forget.
@@ -221,7 +244,7 @@ const Set<String> floatingNames = <String>{
 
 /// Resolves one declared version value into a set of versions, or throws with
 /// the reason it cannot be resolved. It never guesses.
-Spec parseSpec(String raw) {
+Spec parseSpec(String raw, [String grammar = grammarBlock]) {
   var text = raw.trim();
   if (text.isEmpty) {
     throw SpecParseException('unreadable', raw);
@@ -257,14 +280,14 @@ Spec parseSpec(String raw) {
     }
     var listUnion = Spec.empty;
     for (final item in items) {
-      listUnion = listUnion.union(parseSpec(item));
+      listUnion = listUnion.union(parseSpec(item, grammar));
     }
     return listUnion;
   }
 
   var union = Spec.empty;
   for (final alt in text.split('||')) {
-    union = union.union(_parseConjunction(alt));
+    union = union.union(_parseConjunction(alt, grammar));
   }
   // Every term parsed and the result holds nothing. That is a real answer --
   // `>=20 <19` is unsatisfiable -- and it is not the same as "could not be
@@ -283,7 +306,7 @@ String _trimQuotes(String s) {
   return text;
 }
 
-Spec _parseConjunction(String text) {
+Spec _parseConjunction(String text, String grammar) {
   final fields = _splitComparators(text);
   if (fields.isEmpty) {
     throw SpecParseException('unreadable', text);
@@ -291,7 +314,7 @@ Spec _parseConjunction(String text) {
   var acc = Spec.any();
   var exclusions = Spec.empty;
   for (final f in fields) {
-    final parsed = _parseComparator(f);
+    final parsed = _parseComparator(f, grammar);
     if (parsed.exclude) {
       exclusions = exclusions.union(parsed.spec);
       continue;
@@ -339,7 +362,7 @@ class _Comparator {
   final bool exclude;
 }
 
-_Comparator _parseComparator(String tok) {
+_Comparator _parseComparator(String tok, String grammar) {
   final split = _splitOperator(tok);
   final op = split.$1;
   var rest = split.$2.trim();
@@ -362,7 +385,12 @@ _Comparator _parseComparator(String tok) {
   final parts = _parseParts(rest);
   final base = parts.$1;
   final precision = parts.$2;
+  final wildcard = parts.$3;
   final block = _blockFor(base, precision);
+
+  if (grammar == grammarPep440) {
+    return _pep440Comparator(tok, op, base, precision, wildcard, block);
+  }
 
   switch (op) {
     case '':
@@ -404,6 +432,68 @@ _Comparator _parseComparator(String tok) {
   }
 }
 
+/// Reads one comparator under Python's grammar.
+///
+/// The difference from the block grammar above is one sentence: PEP 440
+/// compares against the version as written, padded with zeros, and never
+/// against the block that version starts. So `>3.9` admits 3.9.18 -- 3.9.18 is
+/// above 3.9.0 -- where npm's `>18` excludes every 18.x; and `<=3.12` stops at
+/// 3.12.0 where npm's `<=18` admits all of 18.x. Reading a requires-python
+/// with npm's rule reports a repository pinned to 3.9.18 as contradicting
+/// `>3.9`, which pip does not, and reports one pinned to 3.12.4 as satisfying
+/// `<=3.12`, which pip also does not.
+///
+/// A prefix match keeps the block, because that is what PEP 440's own wildcard
+/// form means: `==3.9.*` is every 3.9, and `==3.9` is 3.9.0 alone.
+_Comparator _pep440Comparator(
+    String tok, String op, Version base, int precision, bool wildcard, Spec block) {
+  final exact = Spec(<VersionRange>[VersionRange(base, _nextVersion(base))]);
+  switch (op) {
+    case '':
+    case '=':
+      // PEP 440 defines no bare version and no single `=`. A
+      // `requires-python = "3.9"` is not a specifier pip can read, and
+      // guessing whether its author meant 3.9.0 or every 3.9 is the guess this
+      // app does not make.
+      throw SpecParseException('unreadable', tok);
+    case '==':
+    case '===':
+      return _Comparator(wildcard ? block : exact, false);
+    case '!=':
+      return _Comparator(wildcard ? block : exact, true);
+    case '>=':
+      return _Comparator(
+        Spec(<VersionRange>[VersionRange(base, Version.unbounded)]),
+        false,
+      );
+    case '>':
+      return _Comparator(
+        Spec(<VersionRange>[VersionRange(_nextVersion(base), Version.unbounded)]),
+        false,
+      );
+    case '<':
+      return _Comparator(Spec(<VersionRange>[VersionRange(Version.zero, base)]), false);
+    case '<=':
+      return _Comparator(
+        Spec(<VersionRange>[VersionRange(Version.zero, _nextVersion(base))]),
+        false,
+      );
+    case '~=':
+      // Python's compatible-release operator, which is the same set under both
+      // grammars: `~=3.11` is `>=3.11, ==3.*`.
+      return _Comparator(_compatibleRelease(base, precision), false);
+    default:
+      // `^` and `~` are npm's, and `!` alone is nobody's. A Python file that
+      // carries one is reported unreadable rather than read as npm.
+      throw SpecParseException('unreadable', tok);
+  }
+}
+
+/// The version immediately above v in this app's three-part lattice. It is what
+/// turns PEP 440's closed ends into the half-open intervals everything here is
+/// stated in.
+Version _nextVersion(Version v) => Version(v.major, v.minor, v.patch + 1);
+
 (String, String) _splitOperator(String tok) {
   for (final op in <String>['===', '==', '>=', '<=', '!=', '~=', '>', '<', '=', '^', '~', '!']) {
     if (tok.startsWith(op)) {
@@ -413,9 +503,12 @@ _Comparator _parseComparator(String tok) {
   return ('', tok);
 }
 
-/// Reads the numeric parts of a version and how many of them were written. A
-/// wildcard part ends the version: `1.25.x` is the same declaration as `1.25`.
-(Version, int) _parseParts(String input) {
+/// Reads the numeric parts of a version, how many of them were written, and
+/// whether a wildcard ended it. Under the block grammar `1.25.x` is the same
+/// declaration as `1.25`; under PEP 440 the two differ -- `==3.9.*` is the
+/// whole minor and `==3.9` is exactly 3.9.0 -- so which one was written is
+/// reported rather than thrown away.
+(Version, int, bool) _parseParts(String input) {
   var text = input;
   final cut = text.indexOf(RegExp(r'[-+]'));
   if (cut >= 0) {
@@ -429,6 +522,7 @@ _Comparator _parseComparator(String tok) {
   var minor = 0;
   var patch = 0;
   var precision = 0;
+  var wildcard = false;
   for (var i = 0; i < fields.length; i++) {
     if (i > 2) {
       // A fourth part is not a version this app can order.
@@ -436,6 +530,7 @@ _Comparator _parseComparator(String tok) {
     }
     final f = fields[i];
     if (f == 'x' || f == 'X' || f == '*' || f.isEmpty) {
+      wildcard = f.isNotEmpty;
       break;
     }
     final n = int.tryParse(f);
@@ -455,7 +550,7 @@ _Comparator _parseComparator(String tok) {
   if (precision == 0) {
     throw SpecParseException('unreadable', input);
   }
-  return (Version(major, minor, patch), precision);
+  return (Version(major, minor, patch), precision, wildcard);
 }
 
 Spec _blockFor(Version v, int precision) {

@@ -130,6 +130,120 @@ void main() {
     expect(census.filesRead, 0);
   });
 
+  // The same seven documents the Go suite reads, with the same answers. The
+  // two JSON readers are written in different languages against different
+  // parsers, and this table is where they are held to one another: a file one
+  // of them calls whole and the other calls broken is a page that says
+  // something the product does not.
+  group('how much of a package.json was read', () {
+    const cases = <List<Object>>[
+      <Object>['a whole document', '{ "engines": { "node": ">=22" } }\n', false, 1],
+      <Object>[
+        'a document with a byte-order mark',
+        '\uFEFF{ "engines": { "node": ">=22" } }\n',
+        false,
+        1
+      ],
+      <Object>[
+        'a truncated document',
+        '{\n  "engines": { "node": ">=22" },\n  "dependencies": {\n',
+        true,
+        1
+      ],
+      <Object>['a trailing comma', '{\n  "engines": { "node": ">=22" },\n}\n', true, 1],
+      <Object>['a document that is not JSON at all', '{ this is not json\n', true, 0],
+      <Object>[
+        'two documents in one file',
+        '{ "engines": { "node": ">=22" } }\n{}\n',
+        true,
+        1
+      ],
+      <Object>['a document that is not an object', '[1, 2, 3]\n', false, 0],
+    ];
+    for (final c in cases) {
+      test(c[0] as String, () {
+        final got = detect(InputFile(path: 'package.json', content: c[1] as String));
+        expect(got.partlyRead, c[2] as bool);
+        expect(got.sites.length, c[3] as int);
+      });
+    }
+  });
+
+  // The README's own bundle recipe truncates a long package.json mid-object.
+  // The engines range it carries before the break is a real declaration that a
+  // real conflict turns on: it is reported, and the file is named as one this
+  // census only read part of.
+  test('a truncated package.json still reports what it read', () {
+    final census = run(<InputFile>[
+      const InputFile(path: '.nvmrc', content: '20.11.1\n'),
+      const InputFile(path: 'package.json', content: '{\n'
+          '  "name": "example",\n'
+          '  "engines": { "node": ">=22" },\n'
+          '  "dependencies": {\n'
+          '    "left-pad": "1.0.0",\n'),
+    ]);
+    final row = rowFor(census, siteNodeEngines);
+    expect(row.severity, Severity.contradiction, reason: row.note);
+    expect(row.occurrences.first.line, 3);
+    expect(census.filesPartlyRead, <String>['package.json']);
+  });
+
+  // And when nothing at all could be read out of it, the file is still named.
+  // Silence about a file this app could not parse makes a repository that
+  // declares a range look like one that declares nothing.
+  test('a package.json that is not JSON at all is named, not silently zero', () {
+    final census = run(<InputFile>[
+      const InputFile(path: '.nvmrc', content: '20.11.1\n'),
+      const InputFile(path: 'package.json', content: '{ this is not json\n'),
+    ]);
+    expect(census.rows.where((r) => r.siteCode == siteNodeEngines), isEmpty);
+    expect(census.filesPartlyRead, <String>['package.json']);
+    for (final c in census.coverage) {
+      expect(c.text.contains('nothing declares a supported range'), isFalse,
+          reason: 'the coverage line states as fact what the unread file might have said');
+    }
+  });
+
+  test('a byte-order mark is an encoding marker, not content', () {
+    final census = run(<InputFile>[
+      const InputFile(
+          path: 'package.json', content: '\uFEFF{ "engines": { "node": ">=22" } }\n'),
+    ]);
+    expect(rowFor(census, siteNodeEngines).normalised, '>= 22.0.0');
+    expect(census.filesPartlyRead, isEmpty);
+  });
+
+  // The coverage line counts PLACES, not distinct values. Rows collapse by
+  // value, so five workflow files carrying two values are two rows; a line that
+  // counted rows while saying "sites" would tell a reader that one of two build
+  // sites is inside the declared range, when four of five files are.
+  test('coverage counts sites, not collapsed values', () {
+    String workflow(String version) => 'jobs:\n'
+        '  test:\n'
+        '    steps:\n'
+        '      - uses: actions/setup-node@v4\n'
+        '        with:\n'
+        '          node-version: $version\n';
+    final files = <InputFile>[
+      const InputFile(
+          path: 'package.json', content: '{ "engines": { "node": ">=22" } }\n'),
+      InputFile(path: '.github/workflows/legacy.yml', content: workflow('20')),
+    ];
+    for (final name in <String>['a', 'b', 'c', 'd']) {
+      files.add(InputFile(
+          path: '.github/workflows/$name.yml', content: workflow('24')));
+    }
+    final census = run(files);
+    final node = census.coverage.first;
+    expect(node.buildFactSites, 5);
+    expect(node.resolved, 5);
+    expect(node.inside, 4);
+    expect(node.text, contains('4 of 5 build-fact sites'));
+    // And the collapsed row count is deliberately NOT that number, which is the
+    // whole reason this test exists.
+    expect(census.rows.length, 3);
+  });
+
   test('coverage is one line per ecosystem and names its denominator', () {
     final census = run(<InputFile>[
       const InputFile(path: '.nvmrc', content: '22.9.0\n'),

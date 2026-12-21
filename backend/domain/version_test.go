@@ -43,7 +43,7 @@ func TestParseSpec_Resolves(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			spec, err := ParseSpec(tc.text)
+			spec, err := ParseSpec(tc.text, GrammarBlock)
 			if err != nil {
 				t.Fatalf("ParseSpec(%q): %v", tc.text, err)
 			}
@@ -78,7 +78,7 @@ func TestParseSpec_RefusesToGuess(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.text, func(t *testing.T) {
-			_, err := ParseSpec(tc.text)
+			_, err := ParseSpec(tc.text, GrammarBlock)
 			if err == nil {
 				t.Fatalf("ParseSpec(%q) resolved to something; it must not guess", tc.text)
 			}
@@ -97,7 +97,7 @@ func TestParseSpec_RefusesToGuess(t *testing.T) {
 // told apart because one means "you wrote something unsatisfiable" and the
 // other means "this app cannot read what you wrote".
 func TestParseSpec_AnUnsatisfiableRangeIsNotAParseFailure(t *testing.T) {
-	spec, err := ParseSpec(">=20 <19")
+	spec, err := ParseSpec(">=20 <19", GrammarBlock)
 	if err != nil {
 		t.Fatalf("ParseSpec: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestParseSpec_AnUnsatisfiableRangeIsNotAParseFailure(t *testing.T) {
 func TestSpec_SetAlgebra(t *testing.T) {
 	mustParse := func(text string) Spec {
 		t.Helper()
-		s, err := ParseSpec(text)
+		s, err := ParseSpec(text, GrammarBlock)
 		if err != nil {
 			t.Fatalf("ParseSpec(%q): %v", text, err)
 		}
@@ -153,4 +153,110 @@ func TestSpec_SetAlgebra(t *testing.T) {
 			t.Errorf("1.9 did not sort below 1.10")
 		}
 	})
+}
+
+// Python is not npm, and this is the table that says so.
+//
+// Every expectation here was checked against the reference implementation --
+// pip's own packaging library, `SpecifierSet(spec).contains(version)` -- and
+// the "npm reads" column is what the block grammar gives for the same text,
+// which is what this app used to print for a Python file.
+func TestParseSpec_PEP440IsNotNPM(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want string
+		// npm is the same text under the block grammar. It is asserted too, so
+		// that a change to either grammar that quietly merges the two fails
+		// here rather than in a user's repository.
+		npm string
+	}{
+		{"strictly greater is above the version, not above its block", ">3.9", ">= 3.9.1", ">= 3.10.0"},
+		{"less-or-equal stops at the version, not at the end of its block", "<=3.12", "0.0.0 up to 3.12.1", "0.0.0 up to 3.13.0"},
+		{"a floor is the version padded with zeros", ">=3.9", ">= 3.9.0", ">= 3.9.0"},
+		{"less-than stops below the version", "<3.12", "0.0.0 up to 3.12.0", "0.0.0 up to 3.12.0"},
+		{"equality is exact", "==3.9", "3.9.0 up to 3.9.1", "3.9.0 up to 3.10.0"},
+		{"a wildcard equality is the prefix match", "==3.9.*", "3.9.0 up to 3.10.0", "3.9.0 up to 3.10.0"},
+		{"the compatible-release operator is the same under both", "~=3.11", "3.11.0 up to 4.0.0", "3.11.0 up to 4.0.0"},
+		{"a conjunction is an intersection under both", ">=3.9,<4", "3.9.0 up to 4.0.0", "3.9.0 up to 4.0.0"},
+		{"the range that used to swallow a real contradiction", ">=3.9,<=3.12", "3.9.0 up to 3.12.1", "3.9.0 up to 3.13.0"},
+		{"a three-part exclusion is one patch under both", ">=3.9,!=3.9.7,<3.11", "3.9.0 up to 3.9.7, or 3.9.8 up to 3.11.0", "3.9.0 up to 3.9.7, or 3.9.8 up to 3.11.0"},
+		{"a two-part exclusion is one version, not a whole minor", ">=3.9,!=3.10,<3.12", "3.9.0 up to 3.10.0, or 3.10.1 up to 3.12.0", "3.9.0 up to 3.10.0, or 3.11.0 up to 3.12.0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := ParseSpec(tc.text, GrammarPEP440)
+			if err != nil {
+				t.Fatalf("ParseSpec(%q, pep440): %v", tc.text, err)
+			}
+			if got := spec.String(); got != tc.want {
+				t.Errorf("ParseSpec(%q, pep440) = %s, want %s", tc.text, got, tc.want)
+			}
+			other, err := ParseSpec(tc.text, GrammarBlock)
+			if err != nil {
+				t.Fatalf("ParseSpec(%q, block): %v", tc.text, err)
+			}
+			if got := other.String(); got != tc.npm {
+				t.Errorf("ParseSpec(%q, block) = %s, want %s", tc.text, got, tc.npm)
+			}
+		})
+	}
+}
+
+// The three repositories the two grammars disagree about, stated as the
+// question a reader actually asks: does the interpreter this repository pins
+// satisfy what the packaging declares?
+func TestParseSpec_PEP440AgreesWithPip(t *testing.T) {
+	cases := []struct {
+		spec    string
+		version string
+		// contains is what packaging's SpecifierSet(spec).contains(version)
+		// returns.
+		contains bool
+	}{
+		{">3.9", "3.9.18", true},
+		{">3.9", "3.9.0", false},
+		{">=3.9,<=3.12", "3.12.4", false},
+		{">=3.9,<=3.12", "3.12.0", true},
+		{"<=3.9", "3.9.18", false},
+		{"<=3.9", "3.9.0", true},
+		{">=3.10", "3.9.18", false},
+		{"~=3.11", "3.12.0", true},
+		{"==3.9.*", "3.9.18", true},
+		{"==3.9", "3.9.18", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.spec+" contains "+tc.version, func(t *testing.T) {
+			spec, err := ParseSpec(tc.spec, GrammarPEP440)
+			if err != nil {
+				t.Fatalf("ParseSpec(%q): %v", tc.spec, err)
+			}
+			v, _, _, err := parseParts(tc.version)
+			if err != nil {
+				t.Fatalf("parseParts(%q): %v", tc.version, err)
+			}
+			got := false
+			for _, r := range spec.Ranges {
+				if r.Contains(v) {
+					got = true
+					break
+				}
+			}
+			if got != tc.contains {
+				t.Errorf("%q contains %q = %v, want %v (spec reads %s)", tc.spec, tc.version, got, tc.contains, spec)
+			}
+		})
+	}
+}
+
+// PEP 440 has no bare version and no npm operators, and this app says so
+// rather than reading one with the other grammar.
+func TestParseSpec_PEP440RefusesWhatItDoesNotDefine(t *testing.T) {
+	for _, text := range []string{"3.9", "^3.9", "~3.9", "= 3.9"} {
+		t.Run(text, func(t *testing.T) {
+			if _, err := ParseSpec(text, GrammarPEP440); err == nil {
+				t.Fatalf("ParseSpec(%q, pep440) resolved to something; PEP 440 does not define it", text)
+			}
+		})
+	}
 }

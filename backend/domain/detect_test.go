@@ -18,6 +18,12 @@ type want struct {
 	forced  UndecidedReason
 }
 
+// detectSites is Detect when a case is only about the sites. A case that is
+// about how much of the file was read asserts PartlyRead itself.
+func detectSites(path, content string) []RawSite {
+	return Detect(InputFile{Path: path, Content: content}).Sites
+}
+
 func TestDetect(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -224,16 +230,39 @@ func TestDetect(t *testing.T) {
 			want:    nil,
 		},
 		{
-			name:    "a package.json that is not JSON is read as nothing, not guessed at",
+			name:    "a package.json that is not JSON at all yields no site",
 			path:    "package.json",
 			content: lines("{ this is not json"),
 			want:    nil,
+		},
+		{
+			name: "a package.json truncated after the declaration still yields it",
+			path: "package.json",
+			content: lines(
+				"{",
+				"  \"name\": \"example\",",
+				"  \"engines\": { \"node\": \">=22\" },",
+				"  \"dependencies\": {",
+				"    \"left\": \"1.0.0\","),
+			want: []want{{code: SiteNodeEngines, line: 3, locator: "engines.node", value: ">=22"}},
+		},
+		{
+			name:    "a byte-order mark is an encoding marker, not content",
+			path:    "package.json",
+			content: "\ufeff{ \"engines\": { \"node\": \">=22\" } }\n",
+			want:    []want{{code: SiteNodeEngines, line: 1, locator: "engines.node", value: ">=22"}},
+		},
+		{
+			name:    "a trailing comma stops the parser after the declaration, not before it",
+			path:    "package.json",
+			content: lines("{", "  \"engines\": { \"node\": \">=22\" },", "}"),
+			want:    []want{{code: SiteNodeEngines, line: 2, locator: "engines.node", value: ">=22"}},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := Detect(InputFile{Path: tc.path, Content: tc.content})
+			got := detectSites(tc.path, tc.content)
 			if len(got) != len(tc.want) {
 				t.Fatalf("got %d site(s), want %d: %+v", len(got), len(tc.want), got)
 			}
@@ -323,5 +352,36 @@ func TestSkippedDirectories(t *testing.T) {
 		if IsSkippedDirectory(name) {
 			t.Errorf("%q should not be skipped", name)
 		}
+	}
+}
+
+// A file that does not parse to the end says so, and the census is what tells
+// the reader. This is the other half of the truncation case above: the row is
+// reported, AND the file is reported as one this app stopped reading.
+func TestDetect_ReportsThatAFileWasOnlyPartlyRead(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		partly  bool
+		sites   int
+	}{
+		{"a whole document", "{ \"engines\": { \"node\": \">=22\" } }\n", false, 1},
+		{"a document with a byte-order mark", "\ufeff{ \"engines\": { \"node\": \">=22\" } }\n", false, 1},
+		{"a truncated document", "{\n  \"engines\": { \"node\": \">=22\" },\n  \"dependencies\": {\n", true, 1},
+		{"a trailing comma", "{\n  \"engines\": { \"node\": \">=22\" },\n}\n", true, 1},
+		{"a document that is not JSON at all", "{ this is not json\n", true, 0},
+		{"two documents in one file", "{ \"engines\": { \"node\": \">=22\" } }\n{}\n", true, 1},
+		{"a document that is not an object", "[1, 2, 3]\n", false, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Detect(InputFile{Path: "package.json", Content: tc.content})
+			if got.PartlyRead != tc.partly {
+				t.Errorf("PartlyRead = %v, want %v", got.PartlyRead, tc.partly)
+			}
+			if len(got.Sites) != tc.sites {
+				t.Errorf("got %d site(s), want %d: %+v", len(got.Sites), tc.sites, got.Sites)
+			}
+		})
 	}
 }

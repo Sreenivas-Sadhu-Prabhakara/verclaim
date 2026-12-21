@@ -68,6 +68,54 @@ void main() {
     });
   });
 
+  // Python is not npm. The same table is asserted on the Go side, and every
+  // expectation in it was checked against the reference implementation -- pip's
+  // own packaging library, SpecifierSet(spec).contains(version).
+  group('PEP 440 is not npm', () {
+    const pep440 = <String, String>{
+      '>3.9': '>= 3.9.1',
+      '<=3.12': '0.0.0 up to 3.12.1',
+      '>=3.9': '>= 3.9.0',
+      '<3.12': '0.0.0 up to 3.12.0',
+      '==3.9': '3.9.0 up to 3.9.1',
+      '==3.9.*': '3.9.0 up to 3.10.0',
+      '~=3.11': '3.11.0 up to 4.0.0',
+      '>=3.9,<4': '3.9.0 up to 4.0.0',
+      '>=3.9,<=3.12': '3.9.0 up to 3.12.1',
+      '>=3.9,!=3.10,<3.12': '3.9.0 up to 3.10.0, or 3.10.1 up to 3.12.0',
+    };
+    const block = <String, String>{
+      '>3.9': '>= 3.10.0',
+      '<=3.12': '0.0.0 up to 3.13.0',
+      '>=3.9': '>= 3.9.0',
+      '<3.12': '0.0.0 up to 3.12.0',
+      '==3.9': '3.9.0 up to 3.10.0',
+      '==3.9.*': '3.9.0 up to 3.10.0',
+      '~=3.11': '3.11.0 up to 4.0.0',
+      '>=3.9,<4': '3.9.0 up to 4.0.0',
+      '>=3.9,<=3.12': '3.9.0 up to 3.13.0',
+      '>=3.9,!=3.10,<3.12': '3.9.0 up to 3.10.0, or 3.11.0 up to 3.12.0',
+    };
+    pep440.forEach((text, want) {
+      test('$text reads as $want under PEP 440', () {
+        expect(parseSpec(text, grammarPep440).toString(), want);
+        // And the block grammar is asserted too, so a change that quietly
+        // merges the two fails here rather than in a user's repository.
+        expect(parseSpec(text, grammarBlock).toString(), block[text]);
+      });
+    });
+
+    test('PEP 440 defines no bare version and no npm operators', () {
+      for (final text in <String>['3.9', '^3.9', '~3.9']) {
+        expect(
+          () => parseSpec(text, grammarPep440),
+          throwsA(isA<SpecParseException>()),
+          reason: 'PEP 440 does not define $text',
+        );
+      }
+    });
+  });
+
   test('an unsatisfiable range is a real answer, not a parse failure', () {
     expect(parseSpec('>=20 <19').isEmpty, isTrue);
   });

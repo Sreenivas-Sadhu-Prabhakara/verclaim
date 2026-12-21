@@ -135,11 +135,19 @@ SERVER_PIDS=()
 DBDIR="$WORK/db"
 mkdir -p "$DBDIR"
 
+# SKIP_PROBE is a test file this script plants inside app/test to prove the
+# skipped-test reader can see a skip. It is named here so that cleanup removes
+# it however the script exits: a planted test left behind would be a skipped
+# test in the app's own suite, which is the exact thing this gate exists to
+# catch.
+SKIP_PROBE="app/test/verify_skip_probe_test.dart"
+
 cleanup() {
   local pid
   for pid in "${SERVER_PIDS[@]:-}"; do
     [ -n "$pid" ] && kill "$pid" >/dev/null 2>&1
   done
+  rm -f "$ROOT/$SKIP_PROBE"
   if [ "$KEEP_DB" = 1 ]; then
     local keep="${TMPDIR:-/tmp}/verify-db-kept-$$"
     mkdir -p "$keep" && cp -R "$DBDIR"/. "$keep"/ 2>/dev/null
@@ -1054,13 +1062,92 @@ else
 fi
 
 check 5 "flutter test"
+#
+# -json, not the default reporter. `flutter test` exits 0 when a test skips
+# itself -- the summary prints `+141 ~1: All tests passed!` and returns 0 -- so
+# a check that reads only the exit status counts a test that never ran as a
+# test that passed. That is the hole the Go half of this script builds a
+# dedicated reader to close, and the Dart half needs the same one: the
+# amendment-mandated tests live in app/test, and `skip: true` on any of them
+# would leave this gate printing ALL VERIFY GREEN with the test not run.
+cat > "$WORK/fluttertest.py" <<'FLUTTERTEST'
+# Reader for `flutter test --reporter json`.
+#
+# A per-test skip is a "testDone" event with "skipped": true and
+# "hidden": false. The hidden ones are the loading suites the runner creates
+# for each file; they are not the app's tests and they are not counted.
+import json, sys
+
+path = sys.argv[1]
+names, skipped, failed, passed = {}, [], [], 0
+for line in open(path, encoding="utf-8", errors="replace"):
+    line = line.strip()
+    if not line.startswith("{"):
+        continue
+    try:
+        ev = json.loads(line)
+    except ValueError:
+        continue
+    if ev.get("type") == "testStart":
+        t = ev.get("test", {})
+        names[t.get("id")] = t.get("name", "")
+    elif ev.get("type") == "testDone":
+        if ev.get("hidden"):
+            continue
+        name = names.get(ev.get("testID"), "?")
+        if ev.get("skipped"):
+            skipped.append(name)
+        elif ev.get("result") == "success":
+            passed += 1
+        else:
+            failed.append(name)
+
+print("NOTE|%d test(s) ran and passed" % passed)
+for name in failed:
+    print("FAILED|%s" % name)
+for name in sorted(skipped):
+    print("SKIPPED|%s" % name)
+sys.exit(1 if (skipped or failed) else 0)
+FLUTTERTEST
+
+# The reader is shown a skip before it is believed about the real suite: a
+# parser that silently matches nothing reports a clean run. The probe is a real
+# test file in the real app, run on its own and removed again, so what is
+# proved is that THIS reader sees a skip in THIS suite's output format.
 if [ ! -d app ]; then
   fail "there is no app/ directory"
-elif (cd app && flutter test) >"$LOGS/flutter-test.log" 2>&1; then
-  tail -n 3 "$LOGS/flutter-test.log" | sed 's/^/            /'
-  pass "widget, parity and contrast tests green"
 else
-  tail_log "$LOGS/flutter-test.log" 40; fail "flutter test failed"
+  cat > "$SKIP_PROBE" <<'PROBE'
+import 'package:flutter_test/flutter_test.dart';
+
+// Planted by scripts/verify.sh and deleted again in the same check. If this
+// file is ever found in a working tree, the gate died part-way through check 5.
+void main() {
+  test('planted skip', () {}, skip: true);
+}
+PROBE
+  (cd app && flutter test --reporter json test/"$(basename "$SKIP_PROBE")") \
+    >"$LOGS/flutter-skipprobe.json" 2>&1 || true
+  rm -f "$SKIP_PROBE"
+  if python3 "$WORK/fluttertest.py" "$LOGS/flutter-skipprobe.json" >/dev/null 2>&1; then
+    fail "the skipped-test reader did not see a planted skip: true, so its silence about the real suite means nothing"
+  else
+    note "skipped-test reader self-test: a planted skip: true was seen"
+    if (cd app && flutter test --reporter json) >"$LOGS/flutter-test.json" 2>&1; then
+      FTEST_OUT=$(python3 "$WORK/fluttertest.py" "$LOGS/flutter-test.json")
+      FTEST_RC=$?
+      echo "$FTEST_OUT" | sed -n 's/^NOTE|/            /p'
+      if [ "$FTEST_RC" != 0 ]; then
+        echo "$FTEST_OUT" | sed -n 's/^SKIPPED|/            skipped: /p'
+        echo "$FTEST_OUT" | sed -n 's/^FAILED|/            failed: /p'
+        fail "a Dart test skipped itself; a skipped test is not a passing test"
+      else
+        pass "widget, parity and contrast tests green, with no test skipping itself"
+      fi
+    else
+      tail_log "$LOGS/flutter-test.json" 40; fail "flutter test failed"
+    fi
+  fi
 fi
 
 check 6 "contrast is computed, not asserted by hand"

@@ -161,6 +161,8 @@ reader-facing pages. It prints `ALL VERIFY GREEN` only when every check passes.
 - verclaim reads the files you give it and says what each one declares. It cannot tell you which declaration your build actually obeys.
 - It resolves a version only where the text is a version. A moving tag, an untagged image, a digest and every workflow expression are reported as undecided with the reason, and nothing here guesses what they will resolve to.
 - It reads a GitHub Actions workflow with a line scanner and not a YAML parser, so an input written as a block scalar, or nested somewhere the scanner does not follow, is not seen at all.
+- It reads a `package.json` with a JSON parser and stops where the JSON stops. A file that is not valid JSON -- truncated by a `head` or carrying a trailing comma -- yields the declarations before the syntax error and is then named as a file this census only partly read.
+- It reads `requires-python` and `python_requires` with Python's own grammar (PEP 440) and an npm range with npm's, so `>3.9` admits 3.9.18 in a `pyproject.toml` and `>18` excludes every 18.x in a `package.json`. A Python specifier PEP 440 does not define, including a bare version with no operator, is reported as unreadable rather than read as npm's.
 - It knows the file shapes in its own catalogue and no others, so a repository it finds nothing in is one it read nothing out of, not one that has nothing to find.
 - It makes no request to any network. It does not know which versions exist, which are still supported, or which one is newest.
 - It does not implement the whole of semantic versioning: a pre-release suffix is dropped and the release part kept, so two pre-releases of one version are not put in order.

@@ -264,6 +264,7 @@ type censusDTO struct {
 	FilesOffered               int              `json:"filesOffered"`
 	FilesRead                  int              `json:"filesRead"`
 	FilesTooLarge              []string         `json:"filesTooLarge"`
+	FilesPartlyRead            []string         `json:"filesPartlyRead"`
 	FilesBeyondLimit           int              `json:"filesBeyondLimit"`
 	SitesFound                 int              `json:"sitesFound"`
 	SitesWithoutCatalogueEntry int              `json:"sitesWithoutCatalogueEntry"`
@@ -288,6 +289,10 @@ func censusToDTO(c domain.Census) censusDTO {
 	tooLarge := c.FilesTooLarge
 	if tooLarge == nil {
 		tooLarge = []string{}
+	}
+	partlyRead := c.FilesPartlyRead
+	if partlyRead == nil {
+		partlyRead = []string{}
 	}
 	coverage := make([]coverageDTO, 0, len(c.Coverage))
 	for _, cov := range c.Coverage {
@@ -325,6 +330,7 @@ func censusToDTO(c domain.Census) censusDTO {
 		FilesOffered:               c.FilesOffered,
 		FilesRead:                  c.FilesRead,
 		FilesTooLarge:              tooLarge,
+		FilesPartlyRead:            partlyRead,
 		FilesBeyondLimit:           c.FilesBeyondLimit,
 		SitesFound:                 c.SitesFound,
 		SitesWithoutCatalogueEntry: c.SitesWithoutCatalogueEntry,

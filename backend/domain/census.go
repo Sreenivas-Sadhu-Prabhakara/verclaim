@@ -96,19 +96,25 @@ func (r Row) At() Occurrence {
 // product.
 type Coverage struct {
 	Ecosystem Ecosystem
-	// BuildFactSites is how many distinct build-fact assertions were found,
-	// resolved or not.
+	// BuildFactSites is how many build-fact SITES were found, resolved or not:
+	// places, counted one per file and line, not distinct values.
+	//
+	// Places and not values, because the sentence says "sites" and a reader
+	// reads that as places. Five workflow files, four of them on Node 24 and
+	// one on Node 20, are five sites; collapsed by value they are two rows,
+	// and a line that said "1 of 2" about them would tell a reader that half
+	// their build ran something unsupported when it is one file in five.
 	BuildFactSites int
-	// Resolved is how many of those the version grammar could read. The two
-	// numbers are separate because a build-fact site nobody can resolve is not
-	// a build-fact site that fell outside the range: it is one this app has
-	// nothing to say about, and folding the two together would report a blind
-	// spot as a result.
+	// Resolved is how many of those sites the version grammar could read. The
+	// two numbers are separate because a build-fact site nobody can resolve is
+	// not a build-fact site that fell outside the range: it is one this app
+	// has nothing to say about, and folding the two together would report a
+	// blind spot as a result.
 	Resolved int
-	// Inside is how many of the resolved ones fall entirely within the
+	// Inside is how many of the resolved sites fall entirely within the
 	// declared range.
 	Inside int
-	// FloorCount is how many declared ranges were resolved.
+	// FloorCount is how many sites declared a range that resolved.
 	FloorCount int
 	// FloorText is the intersection of every declared range, rendered, or
 	// empty when nothing declares one.
@@ -130,6 +136,13 @@ type Census struct {
 	// They are named, not counted: a file that was not read is a file this
 	// census says nothing about.
 	FilesTooLarge []string
+	// FilesPartlyRead are the paths whose shape was recognised but whose own
+	// syntax stopped the reader part-way -- a package.json that is not valid
+	// JSON. They are named for the same reason FilesTooLarge are: whatever
+	// this census says about such a file is drawn from the part that parsed,
+	// and a reader who is not told that would read silence about the rest as
+	// an answer about the rest.
+	FilesPartlyRead []string
 	// FilesBeyondLimit is how many candidate files were left unread because
 	// the file-count setting was reached.
 	FilesBeyondLimit int
@@ -296,7 +309,11 @@ func Evaluate(files []InputFile, rootLabel string, catalogue Catalogue, settings
 			continue
 		}
 		census.FilesRead++
-		raws = append(raws, Detect(f)...)
+		found := Detect(f)
+		raws = append(raws, found.Sites...)
+		if found.PartlyRead {
+			census.FilesPartlyRead = append(census.FilesPartlyRead, NormalisePath(f.Path))
+		}
 	}
 	census.SitesFound = len(raws)
 
@@ -357,7 +374,7 @@ func resolve(site Site, raw RawSite) resolved {
 	if raw.Tool != "" {
 		text = strings.TrimPrefix(text, raw.Tool+"@")
 	}
-	spec, err := ParseSpec(text)
+	spec, err := ParseSpec(text, raw.Grammar)
 	if err == nil && site.Kind == KindLanguageMinimum && !hasComparisonOperator(text) {
 		if lo, ok := spec.Lowest(); ok {
 			spec = Spec{Ranges: []Range{{Lo: lo, Hi: unbounded}}}
@@ -683,6 +700,9 @@ func anchorNotes(anchors map[string]*group) []AnchorNote {
 // its own right; the moment this grows past a sentence it is a different tool,
 // and this one stops being a census.
 func coverageLines(groups []*group) []Coverage {
+	// Every count here is over occurrences, never over groups. A group is one
+	// distinct VALUE, however many files wrote it; the line speaks of sites,
+	// and a site is a place. sitesIn is the one place that conversion happens.
 	type acc struct {
 		buildFacts   []*group
 		unresolvedBF int
@@ -700,7 +720,7 @@ func coverageLines(groups []*group) []Coverage {
 		}
 		if !g.decided {
 			if g.site.Kind == KindBuildFact {
-				a.unresolvedBF++
+				a.unresolvedBF += sitesIn(g)
 			}
 			continue
 		}
@@ -718,11 +738,19 @@ func coverageLines(groups []*group) []Coverage {
 		if !present {
 			continue
 		}
+		resolvedSites := 0
+		for _, b := range a.buildFacts {
+			resolvedSites += sitesIn(b)
+		}
+		floorSites := 0
+		for _, f := range a.floors {
+			floorSites += sitesIn(f)
+		}
 		c := Coverage{
 			Ecosystem:      e,
-			BuildFactSites: len(a.buildFacts) + a.unresolvedBF,
-			Resolved:       len(a.buildFacts),
-			FloorCount:     len(a.floors),
+			BuildFactSites: resolvedSites + a.unresolvedBF,
+			Resolved:       resolvedSites,
+			FloorCount:     floorSites,
 		}
 		if len(a.floors) > 0 {
 			combined := AnySpec()
@@ -732,7 +760,7 @@ func coverageLines(groups []*group) []Coverage {
 			c.FloorText = combined.String()
 			for _, b := range a.buildFacts {
 				if b.spec.Subtract(combined).IsEmpty() {
-					c.Inside++
+					c.Inside += sitesIn(b)
 				}
 			}
 		}
@@ -742,19 +770,37 @@ func coverageLines(groups []*group) []Coverage {
 	return out
 }
 
+// sitesIn is how many places wrote one collapsed value. A group always has at
+// least one occurrence, and a group with none would be a group nothing
+// produced, so the floor of 1 is a guard and not a guess.
+func sitesIn(g *group) int {
+	if len(g.occ) == 0 {
+		return 1
+	}
+	return len(g.occ)
+}
+
 // coverageText writes the line. Every figure in it names what it is out of:
 // "2 of 3 build-fact sites" is a fraction a reader can check, and a bare "2"
 // is not.
+//
+// Every sentence is about the files this census read, and says so. The
+// difference matters most in the first case: "nothing declares a supported
+// range" is a claim about the repository, and this app cannot make it -- a
+// file over the size setting, or one whose JSON stops parsing, may declare one
+// on a line nothing here ever saw. "Nothing this census read" is a claim about
+// this census, which is the only thing it knows. The skipped and partly-read
+// files are named underneath, so a reader can see which.
 func coverageText(c Coverage) string {
 	name := c.Ecosystem.Label()
 	switch {
 	case c.FloorCount == 0 && c.BuildFactSites == 0:
-		return fmt.Sprintf("%s: nothing declares a supported range and no site here executes a version, so there is no coverage to state.", name)
+		return fmt.Sprintf("%s: nothing this census read declares a supported range, and nothing it read executes a version, so there is no coverage to state.", name)
 	case c.FloorCount == 0:
-		return fmt.Sprintf("%s: %d of %d build-fact site(s) resolved, and no declared range to measure them against.",
+		return fmt.Sprintf("%s: %d of %d build-fact site(s) resolved, and nothing this census read declares a range to measure them against.",
 			name, c.Resolved, c.BuildFactSites)
 	case c.BuildFactSites == 0:
-		return fmt.Sprintf("%s: declared range %s, and no build-fact site at all, so nothing here is known to execute any of it.", name, c.FloorText)
+		return fmt.Sprintf("%s: declared range %s, and no build-fact site in anything this census read, so nothing here is known to execute any of it.", name, c.FloorText)
 	case c.Resolved == 0:
 		return fmt.Sprintf("%s: declared range %s; 0 of %d build-fact sites could be resolved, so none of them is known to execute any of it.",
 			name, c.FloorText, c.BuildFactSites)

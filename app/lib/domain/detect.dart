@@ -5,7 +5,7 @@
 /// catalogue and the version grammar decide what that text means.
 library;
 
-import 'dart:convert';
+import 'version.dart' show grammarBlock, grammarPep440;
 
 /// The catalogue codes. A code is a promise: it identifies the same declaration
 /// site in every version of this app.
@@ -69,6 +69,7 @@ class RawSite {
     required this.value,
     this.tool = '',
     this.forcedReason = '',
+    this.grammar = grammarBlock,
   });
 
   final String code;
@@ -82,6 +83,25 @@ class RawSite {
   /// for a reason the grammar cannot see from the text alone. Carries the wire
   /// form of an UndecidedReason.
   final String forcedReason;
+
+  /// The rule book the value is written in. The detector sets it because the
+  /// detector is what knows the file format: a requires-python is a PEP 440
+  /// specifier and an engines.node is an npm range, and the two read `>3.9`
+  /// and `>18` by different rules.
+  final String grammar;
+}
+
+/// What one file produced: the declaration sites found in it, and whether the
+/// reader was stopped by the file's own syntax before the end.
+class DetectResult {
+  const DetectResult(this.sites, {this.partlyRead = false});
+
+  final List<RawSite> sites;
+
+  /// True when the file's shape was recognised but its syntax broke part-way,
+  /// so [sites] holds what was read BEFORE the break and anything after it is
+  /// not in this census.
+  final bool partlyRead;
 }
 
 /// The kind of file a path names.
@@ -260,37 +280,44 @@ String formatBundle(List<InputFile> files) {
 }
 
 /// Reads one file and reports every declaration site in it.
-List<RawSite> detect(InputFile file) {
+DetectResult detect(InputFile file) {
   final path = normalisePath(file.path);
+  // A UTF-8 byte-order mark is an encoding marker and not content. It is
+  // stripped here, once, for every shape: left in place it makes the first
+  // value of a .nvmrc unreadable and stops the JSON reader on the first byte,
+  // and neither is a fact about the repository. It sits before the first
+  // newline, so no line number moves.
+  final content =
+      file.content.startsWith('\uFEFF') ? file.content.substring(1) : file.content;
   switch (shapeOf(path)) {
     case FileShape.nvmrc:
-      return _wholeFileSite(siteNodeNvmrc, path, file.content);
+      return DetectResult(_wholeFileSite(siteNodeNvmrc, path, content));
     case FileShape.nodeVersion:
-      return _wholeFileSite(siteNodeVersionFile, path, file.content);
+      return DetectResult(_wholeFileSite(siteNodeVersionFile, path, content));
     case FileShape.pythonVersion:
-      return _wholeFileSite(sitePythonVersionFile, path, file.content);
+      return DetectResult(_wholeFileSite(sitePythonVersionFile, path, content));
     case FileShape.goVersion:
-      return _wholeFileSite(siteGoVersionFile, path, file.content);
+      return DetectResult(_wholeFileSite(siteGoVersionFile, path, content));
     case FileShape.toolVersions:
-      return _detectToolVersions(path, file.content);
+      return DetectResult(_detectToolVersions(path, content));
     case FileShape.mise:
-      return _detectMise(path, file.content);
+      return DetectResult(_detectMise(path, content));
     case FileShape.packageJson:
-      return _detectPackageJson(path, file.content);
+      return _detectPackageJson(path, content);
     case FileShape.pyproject:
-      return _detectPyProject(path, file.content);
+      return DetectResult(_detectPyProject(path, content));
     case FileShape.setupCfg:
-      return _detectSetupCfg(path, file.content);
+      return DetectResult(_detectSetupCfg(path, content));
     case FileShape.goMod:
-      return _detectGoMod(path, file.content);
+      return DetectResult(_detectGoMod(path, content));
     case FileShape.netlify:
-      return _detectNetlify(path, file.content);
+      return DetectResult(_detectNetlify(path, content));
     case FileShape.dockerfile:
-      return _detectDockerfile(path, file.content);
+      return DetectResult(_detectDockerfile(path, content));
     case FileShape.githubWorkflow:
-      return _detectWorkflow(path, file.content);
+      return DetectResult(_detectWorkflow(path, content));
     case FileShape.none:
-      return const <RawSite>[];
+      return const DetectResult(<RawSite>[]);
   }
 }
 
@@ -395,10 +422,17 @@ const Map<String, List<String>> _packageJsonPaths = <String, List<String>>{
   'volta.node': <String>[siteNodeVolta, 'volta.node'],
 };
 
-List<RawSite> _detectPackageJson(String path, String content) {
-  final hits = _scanJsonScalars(content, _packageJsonPaths.keys.toSet());
+/// Reads the three declarations a package.json can carry.
+///
+/// It returns what it read AND whether the document parsed to the end, because
+/// a package.json that does not parse is not a package.json that declares
+/// nothing. The two are told apart in the census: the sites found before the
+/// syntax error are reported as ordinary rows, and the file is named as one
+/// this census only read part of.
+DetectResult _detectPackageJson(String path, String content) {
+  final scan = _scanJsonScalars(content, _packageJsonPaths.keys.toSet());
   final out = <RawSite>[];
-  for (final h in hits) {
+  for (final h in scan.scalars) {
     final entry = _packageJsonPaths[h.path]!;
     var tool = '';
     var forced = '';
@@ -418,7 +452,7 @@ List<RawSite> _detectPackageJson(String path, String content) {
       forcedReason: forced,
     ));
   }
-  return out;
+  return DetectResult(out, partlyRead: !scan.whole);
 }
 
 /// Reads the tool out of `pnpm@10.28.1`. The tool name matters: two
@@ -454,79 +488,282 @@ class _JsonScalar {
   final int line;
 }
 
+/// What one JSON document yielded: the scalars at the wanted paths, and
+/// whether the reader reached the end of the document.
+class _JsonScan {
+  const _JsonScan(this.scalars, this.whole);
+  final List<_JsonScalar> scalars;
+  final bool whole;
+}
+
+class _JsonSyntaxError implements Exception {
+  const _JsonSyntaxError();
+}
+
 /// Walks a JSON document and reports the scalar values at the wanted dotted
 /// paths, with the line each key sits on.
 ///
-/// A document that does not parse reports nothing: package.json files that are
-/// not JSON exist, and guessing at one would anchor a row to a line that means
-/// nothing.
-List<_JsonScalar> _scanJsonScalars(String content, Set<String> want) {
-  Object? decoded;
-  try {
-    decoded = jsonDecode(content);
-  } on FormatException {
-    return const <_JsonScalar>[];
-  }
-  if (decoded is! Map<String, dynamic>) {
-    return const <_JsonScalar>[];
-  }
-  final out = <_JsonScalar>[];
-  void walk(Map<String, dynamic> node, String prefix) {
-    node.forEach((key, value) {
-      final child = prefix.isEmpty ? key : '$prefix.$key';
-      if (value is Map<String, dynamic>) {
-        walk(value, child);
-        return;
-      }
-      if (value is List) {
-        return;
-      }
-      if (want.contains(child)) {
-        out.add(_JsonScalar(child, _scalarText(value), _lineOfKey(content, child)));
-      }
-    });
-  }
-
-  walk(decoded, '');
-  out.sort((a, b) => a.line.compareTo(b.line));
-  return out;
-}
-
-String _scalarText(Object? value) {
-  if (value == null) {
-    return '';
-  }
-  if (value is bool) {
-    return value ? 'true' : 'false';
-  }
-  if (value is num) {
-    return value is int ? '$value' : '$value';
-  }
-  return '$value';
-}
-
-/// The line the last element of a dotted path sits on.
+/// This is a token walk rather than a call to `jsonDecode`, for the reason the
+/// Go side uses a streaming decoder: a document that stops parsing part-way
+/// still declares whatever it declared before the break, and `jsonDecode` is
+/// all-or-nothing. Nothing is guessed past the break -- the walk does not
+/// resume, and every value returned was read off a real line -- but nothing
+/// already read is thrown away either. Discarding it is what made a truncated
+/// package.json report a repository as declaring nothing at all.
 ///
-/// Dart's JSON decoder keeps no offsets, so the line is found by looking for
-/// the key in the source, under its parent when it has one. It is the same
-/// answer the Go side reads out of the decoder's own offsets, and the parity
-/// test holds the two together.
-int _lineOfKey(String content, String dottedPath) {
-  final parts = dottedPath.split('.');
-  var from = 0;
-  for (var i = 0; i < parts.length; i++) {
-    final needle = '"${parts[i]}"';
-    final at = content.indexOf(needle, from);
-    if (at < 0) {
-      return 1;
+/// It is strict in the same places encoding/json is strict: a trailing comma,
+/// an unquoted key, a stray literal and a second document after the first are
+/// all syntax errors here too, so the two evaluators agree about which files
+/// are whole.
+_JsonScan _scanJsonScalars(String content, Set<String> want) {
+  final reader = _JsonReader(content, want);
+  try {
+    reader.value('', 1);
+    reader.skipSpace();
+    if (!reader.atEnd) {
+      // `{} {}` is not one document.
+      return _JsonScan(reader.out, false);
     }
-    from = at + needle.length;
-    if (i == parts.length - 1) {
-      return '\n'.allMatches(content.substring(0, at)).length + 1;
+  } on _JsonSyntaxError {
+    return _JsonScan(reader.out, false);
+  }
+  return _JsonScan(reader.out, true);
+}
+
+/// A minimal JSON token walk. It exists to answer one question -- what scalar
+/// sits at each wanted dotted path, and on which line -- and it reads the
+/// document once, forwards, keeping what it has collected when the syntax
+/// breaks.
+class _JsonReader {
+  _JsonReader(this.src, this.want) : _lineStarts = _lineStartsOf(src);
+
+  final String src;
+  final Set<String> want;
+  final List<int> _lineStarts;
+  final List<_JsonScalar> out = <_JsonScalar>[];
+  int pos = 0;
+
+  bool get atEnd => pos >= src.length;
+
+  static List<int> _lineStartsOf(String s) {
+    final starts = <int>[0];
+    for (var i = 0; i < s.length; i++) {
+      if (s.codeUnitAt(i) == 0x0a) {
+        starts.add(i + 1);
+      }
+    }
+    return starts;
+  }
+
+  /// The 1-based line an offset falls on.
+  int lineAt(int offset) {
+    var lo = 0;
+    var hi = _lineStarts.length - 1;
+    while (lo < hi) {
+      final mid = (lo + hi + 1) >> 1;
+      if (_lineStarts[mid] <= offset) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return lo + 1;
+  }
+
+  void skipSpace() {
+    while (pos < src.length) {
+      final c = src.codeUnitAt(pos);
+      if (c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0d) {
+        pos++;
+        continue;
+      }
+      return;
     }
   }
-  return 1;
+
+  Never fail() => throw const _JsonSyntaxError();
+
+  /// Reads one value at [prefix]. [keyLine] is the line the key that
+  /// introduced it sits on, which is what a row anchors to.
+  void value(String prefix, int keyLine) {
+    skipSpace();
+    if (atEnd) {
+      fail();
+    }
+    final c = src[pos];
+    if (c == '{') {
+      object(prefix);
+      return;
+    }
+    if (c == '[') {
+      array(prefix, keyLine);
+      return;
+    }
+    final text = scalar();
+    if (want.contains(prefix)) {
+      out.add(_JsonScalar(prefix, text, keyLine));
+    }
+  }
+
+  void object(String prefix) {
+    pos++; // '{'
+    skipSpace();
+    if (!atEnd && src[pos] == '}') {
+      pos++;
+      return;
+    }
+    while (true) {
+      skipSpace();
+      if (atEnd || src[pos] != '"') {
+        fail();
+      }
+      final name = string();
+      // The offset is read AFTER the key, because it is the end of the token
+      // just consumed; a key and its closing quote are on one line.
+      final keyLine = lineAt(pos - 1);
+      skipSpace();
+      if (atEnd || src[pos] != ':') {
+        fail();
+      }
+      pos++;
+      final child = prefix.isEmpty ? name : '$prefix.$name';
+      value(child, keyLine);
+      skipSpace();
+      if (atEnd) {
+        fail();
+      }
+      if (src[pos] == ',') {
+        pos++;
+        continue;
+      }
+      if (src[pos] == '}') {
+        pos++;
+        return;
+      }
+      fail();
+    }
+  }
+
+  void array(String prefix, int keyLine) {
+    pos++; // '['
+    skipSpace();
+    if (!atEnd && src[pos] == ']') {
+      pos++;
+      return;
+    }
+    while (true) {
+      value('$prefix[]', keyLine);
+      skipSpace();
+      if (atEnd) {
+        fail();
+      }
+      if (src[pos] == ',') {
+        pos++;
+        continue;
+      }
+      if (src[pos] == ']') {
+        pos++;
+        return;
+      }
+      fail();
+    }
+  }
+
+  /// Reads a string, returning it decoded. The escapes are JSON's own.
+  String string() {
+    pos++; // opening quote
+    final b = StringBuffer();
+    while (true) {
+      if (atEnd) {
+        fail();
+      }
+      final c = src[pos];
+      if (c == '"') {
+        pos++;
+        return b.toString();
+      }
+      if (c == r'\') {
+        pos++;
+        if (atEnd) {
+          fail();
+        }
+        final e = src[pos];
+        pos++;
+        switch (e) {
+          case '"':
+            b.write('"');
+          case r'\':
+            b.write(r'\');
+          case '/':
+            b.write('/');
+          case 'b':
+            b.write('\b');
+          case 'f':
+            b.write('\f');
+          case 'n':
+            b.write('\n');
+          case 'r':
+            b.write('\r');
+          case 't':
+            b.write('\t');
+          case 'u':
+            if (pos + 4 > src.length) {
+              fail();
+            }
+            final hex = src.substring(pos, pos + 4);
+            final code = int.tryParse(hex, radix: 16);
+            if (code == null) {
+              fail();
+            }
+            b.writeCharCode(code);
+            pos += 4;
+          default:
+            fail();
+        }
+        continue;
+      }
+      if (c.codeUnitAt(0) < 0x20) {
+        fail();
+      }
+      b.write(c);
+      pos++;
+    }
+  }
+
+  /// Reads a string, number or literal and returns it as the text a row
+  /// reports. A number keeps the digits as they were written, which is what
+  /// the Go side's decoder does with UseNumber; null reads as empty, because
+  /// a null declares no version.
+  String scalar() {
+    if (src[pos] == '"') {
+      return string();
+    }
+    if (src.startsWith('true', pos)) {
+      pos += 4;
+      return 'true';
+    }
+    if (src.startsWith('false', pos)) {
+      pos += 5;
+      return 'false';
+    }
+    if (src.startsWith('null', pos)) {
+      pos += 4;
+      return '';
+    }
+    final start = pos;
+    while (pos < src.length && _numberChars.contains(src[pos])) {
+      pos++;
+    }
+    final text = src.substring(start, pos);
+    if (!_numberPattern.hasMatch(text)) {
+      fail();
+    }
+    return text;
+  }
 }
+
+const String _numberChars = '-+.eE0123456789';
+final RegExp _numberPattern = RegExp(r'^-?(0|[1-9]\d*)(\.\d+)?([eE][-+]?\d+)?$');
 
 List<RawSite> _detectPyProject(String path, String content) {
   final out = <RawSite>[];
@@ -550,6 +787,7 @@ List<RawSite> _detectPyProject(String path, String content) {
       path: path,
       line: i + 1,
       locator: '[project] requires-python',
+      grammar: grammarPep440,
       value: kv.$2.trim(),
     ));
   }
@@ -578,6 +816,7 @@ List<RawSite> _detectSetupCfg(String path, String content) {
       path: path,
       line: i + 1,
       locator: '[options] python_requires',
+      grammar: grammarPep440,
       value: kv.$2.trim(),
     ));
   }

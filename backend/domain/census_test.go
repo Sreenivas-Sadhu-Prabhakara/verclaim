@@ -27,6 +27,19 @@ func agreeingRepo() []InputFile {
 	}
 }
 
+// workflowSettingNode is a workflow whose one step sets a Node version. Every
+// copy of it is a separate file, and therefore a separate build-fact site,
+// however many of them carry the same number.
+func workflowSettingNode(version string) string {
+	return lines(
+		"jobs:",
+		"  test:",
+		"    steps:",
+		"      - uses: actions/setup-node@v4",
+		"        with:",
+		"          node-version: "+version)
+}
+
 func TestEvaluate_EverythingAgrees(t *testing.T) {
 	c := Evaluate(agreeingRepo(), "agreeing", testCatalogue(t), testSettings())
 
@@ -378,6 +391,124 @@ func TestEvaluate_CoverageIsOneLinePerEcosystemAndNamesItsDenominator(t *testing
 	}
 	if !strings.Contains(node.Text, "2 of 2") {
 		t.Errorf("the line does not name its denominator: %q", node.Text)
+	}
+}
+
+// A package.json the JSON parser cannot finish is not a package.json that
+// declares nothing.
+//
+// This is the README's own bundle recipe: `head -n 2000 .nvmrc package.json`
+// truncates a long package.json mid-object, and the engines range it carries on
+// line 3 is a real declaration that a real conflict turns on. It is reported,
+// and the file is named as one this census only read part of.
+func TestEvaluate_ATruncatedPackageJSONStillReportsWhatItRead(t *testing.T) {
+	files := []InputFile{
+		{Path: ".nvmrc", Content: lines("20.11.1")},
+		{Path: "package.json", Content: lines(
+			"{",
+			"  \"name\": \"example\",",
+			"  \"engines\": { \"node\": \">=22\" },",
+			"  \"dependencies\": {",
+			"    \"left-pad\": \"1.0.0\",")},
+	}
+	c := Evaluate(files, "x", testCatalogue(t), testSettings())
+	row := rowFor(t, c, SiteNodeEngines)
+	if row.Severity != SevContradiction {
+		t.Errorf("the engines range came back at severity %d, want the contradiction: %s", row.Severity, row.Note)
+	}
+	if len(c.FilesPartlyRead) != 1 || c.FilesPartlyRead[0] != "package.json" {
+		t.Errorf("FilesPartlyRead = %v, want [package.json]", c.FilesPartlyRead)
+	}
+	text := c.Text(TextOptions{})
+	if !strings.Contains(text, "package.json is not valid JSON") {
+		t.Errorf("the report does not name the file it only partly read:\n%s", text)
+	}
+}
+
+// And when nothing at all could be read out of it, the file is still named.
+// Silence about a file this app could not parse is the failure mode: it makes a
+// repository that declares a range look like one that declares nothing.
+func TestEvaluate_AnUnparseablePackageJSONIsNamed(t *testing.T) {
+	files := []InputFile{
+		{Path: ".nvmrc", Content: lines("20.11.1")},
+		{Path: "package.json", Content: lines("{ this is not json")},
+	}
+	c := Evaluate(files, "x", testCatalogue(t), testSettings())
+	if countOf(c, SiteNodeEngines) != 0 {
+		t.Errorf("a file nothing could be read out of produced a row; it must not guess")
+	}
+	if len(c.FilesPartlyRead) != 1 {
+		t.Fatalf("FilesPartlyRead = %v, want [package.json]", c.FilesPartlyRead)
+	}
+	text := c.Text(TextOptions{})
+	if !strings.Contains(text, "package.json is not valid JSON") {
+		t.Errorf("the report is silent about a file it could not read:\n%s", text)
+	}
+	if strings.Contains(text, "nothing declares a supported range") {
+		t.Errorf("the coverage line states as fact what the unread file might have said:\n%s", text)
+	}
+}
+
+// The coverage line counts PLACES, not distinct values.
+//
+// This is the case the one-line cap hides: rows collapse by value, so five
+// workflow files carrying two values are two rows. A line that counted rows
+// while saying "sites" would tell a reader that one of two build sites is
+// inside the declared range, when the truth is four of five files are.
+func TestEvaluate_CoverageCountsSitesNotCollapsedValues(t *testing.T) {
+	files := []InputFile{
+		{Path: "package.json", Content: lines("{ \"engines\": { \"node\": \">=22\" } }")},
+		{Path: ".github/workflows/legacy.yml", Content: workflowSettingNode("20")},
+	}
+	for _, name := range []string{"a", "b", "c", "d"} {
+		files = append(files, InputFile{
+			Path:    ".github/workflows/" + name + ".yml",
+			Content: workflowSettingNode("24"),
+		})
+	}
+	c := Evaluate(files, "x", testCatalogue(t), testSettings())
+	cov := c.Coverage[0]
+	if cov.Ecosystem != EcosystemNode {
+		t.Fatalf("the first coverage line is for %s", cov.Ecosystem)
+	}
+	if cov.BuildFactSites != 5 {
+		t.Errorf("BuildFactSites = %d, want 5: five workflow files each declare one", cov.BuildFactSites)
+	}
+	if cov.Resolved != 5 {
+		t.Errorf("Resolved = %d, want 5", cov.Resolved)
+	}
+	if cov.Inside != 4 {
+		t.Errorf("Inside = %d, want 4: four of the five files run 24, which is inside >=22", cov.Inside)
+	}
+	if !strings.Contains(cov.Text, "4 of 5 build-fact sites") {
+		t.Errorf("the line does not state the fraction a reader would check: %q", cov.Text)
+	}
+	// And the collapsed row count is deliberately NOT that number, which is
+	// the whole reason this test exists.
+	if c.Count() != 3 {
+		t.Errorf("got %d row(s), want 3: the five files collapse to two values", c.Count())
+	}
+}
+
+// The same arithmetic on the floor side: one declared range written in four
+// files is four sites, and a reader who sees the count knows how many places
+// they would have to edit.
+func TestEvaluate_CoverageCountsADeclaredRangeOncePerFile(t *testing.T) {
+	files := []InputFile{}
+	for _, dir := range []string{"a", "b", "c", "d"} {
+		files = append(files, InputFile{
+			Path:    dir + "/package.json",
+			Content: lines("{ \"engines\": { \"node\": \">=22\" } }"),
+		})
+	}
+	files = append(files, InputFile{Path: "Dockerfile", Content: lines("FROM node:24.1.0-alpine")})
+	c := Evaluate(files, "x", testCatalogue(t), testSettings())
+	cov := c.Coverage[0]
+	if cov.FloorCount != 4 {
+		t.Errorf("FloorCount = %d, want 4: four package.json files each declare the range", cov.FloorCount)
+	}
+	if cov.BuildFactSites != 1 || cov.Inside != 1 {
+		t.Errorf("coverage = %d of %d, want 1 of 1", cov.Inside, cov.BuildFactSites)
 	}
 }
 

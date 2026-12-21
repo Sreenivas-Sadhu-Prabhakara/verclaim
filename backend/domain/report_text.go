@@ -118,6 +118,9 @@ func (c Census) skippedText() string {
 	for _, p := range c.FilesTooLarge {
 		fmt.Fprintf(&b, "  %s was not read: it is over the size setting, so nothing here is about it\n", p)
 	}
+	for _, p := range c.FilesPartlyRead {
+		fmt.Fprintf(&b, "  %s is not valid JSON: it was read only as far as the syntax holds, so anything after that point is not in this census\n", p)
+	}
 	if c.FilesBeyondLimit > 0 {
 		fmt.Fprintf(&b, "  %d further candidate file(s) were not read: the file-count setting was reached\n", c.FilesBeyondLimit)
 	}

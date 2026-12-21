@@ -554,6 +554,7 @@ class Census {
     required this.filesOffered,
     required this.filesRead,
     required this.filesTooLarge,
+    required this.filesPartlyRead,
     required this.filesBeyondLimit,
     required this.sitesFound,
     required this.sitesWithoutCatalogueEntry,
@@ -572,6 +573,13 @@ class Census {
   final int filesOffered;
   final int filesRead;
   final List<String> filesTooLarge;
+
+  /// The paths whose shape was recognised but whose own syntax stopped the
+  /// reader part-way -- a package.json that is not valid JSON. They are named
+  /// for the same reason filesTooLarge are: whatever this census says about
+  /// such a file is drawn from the part that parsed, and a reader who is not
+  /// told that would read silence about the rest as an answer about the rest.
+  final List<String> filesPartlyRead;
   final int filesBeyondLimit;
   final int sitesFound;
   final int sitesWithoutCatalogueEntry;
@@ -596,6 +604,9 @@ class Census {
         filesOffered: (json['filesOffered'] as num?)?.toInt() ?? 0,
         filesRead: (json['filesRead'] as num?)?.toInt() ?? 0,
         filesTooLarge: ((json['filesTooLarge'] as List<dynamic>?) ?? <dynamic>[])
+            .map((p) => '$p')
+            .toList(growable: false),
+        filesPartlyRead: ((json['filesPartlyRead'] as List<dynamic>?) ?? <dynamic>[])
             .map((p) => '$p')
             .toList(growable: false),
         filesBeyondLimit: (json['filesBeyondLimit'] as num?)?.toInt() ?? 0,

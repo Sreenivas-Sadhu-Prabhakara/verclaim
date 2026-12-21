@@ -2,6 +2,7 @@ package domain
 
 import (
 	"encoding/json"
+	"io"
 	"strings"
 )
 
@@ -32,6 +33,29 @@ type RawSite struct {
 	// -- an image with no tag at all, or a setting that points at another
 	// file. The grammar covers the rest.
 	ForcedReason UndecidedReason
+	// Grammar is the rule book the value is written in. The detector sets it
+	// because the detector is what knows the file format: a requires-python is
+	// a PEP 440 specifier and an engines.node is an npm range, and the two
+	// read `>3.9` and `>18` by different rules. The zero value is the block
+	// grammar, which every site but Python's two uses.
+	Grammar Grammar
+}
+
+// DetectResult is what one file produced: the declaration sites found in it,
+// and whether the reader was stopped by the file's own syntax before the end.
+//
+// PartlyRead is separate from the sites because they answer different
+// questions. The sites are what was read; PartlyRead is how much of the file
+// they are drawn from. A package.json that stops parsing on line 3 can still
+// yield the declaration on line 2, and a census that printed that row without
+// saying the rest of the file was never read would be describing a repository
+// it had not finished looking at.
+type DetectResult struct {
+	Sites []RawSite
+	// PartlyRead is true when the file's shape was recognised but its syntax
+	// broke part-way, so Sites holds what was read BEFORE the break and
+	// anything after it is not in this census.
+	PartlyRead bool
 }
 
 // Detect reads one file and reports every declaration site in it.
@@ -39,37 +63,44 @@ type RawSite struct {
 // The file's shape decides which detectors run. A file this app does not
 // recognise produces nothing, which is not the same as producing nothing to
 // report: the census counts the files it read and says so.
-func Detect(file InputFile) []RawSite {
+func Detect(file InputFile) DetectResult {
 	path := NormalisePath(file.Path)
+	// A UTF-8 byte-order mark is an encoding marker and not content. It is
+	// stripped here, once, for every shape: left in place it makes the first
+	// value of a .nvmrc unreadable and stops encoding/json on the first byte,
+	// and neither is a fact about the repository. It sits before the first
+	// newline, so no line number moves.
+	content := strings.TrimPrefix(file.Content, "\ufeff")
 	switch ShapeOf(path) {
 	case ShapeNvmrc:
-		return wholeFileSite(SiteNodeNvmrc, path, file.Content)
+		return DetectResult{Sites: wholeFileSite(SiteNodeNvmrc, path, content)}
 	case ShapeNodeVersion:
-		return wholeFileSite(SiteNodeVersionFile, path, file.Content)
+		return DetectResult{Sites: wholeFileSite(SiteNodeVersionFile, path, content)}
 	case ShapePythonVersion:
-		return wholeFileSite(SitePythonVersionFile, path, file.Content)
+		return DetectResult{Sites: wholeFileSite(SitePythonVersionFile, path, content)}
 	case ShapeGoVersion:
-		return wholeFileSite(SiteGoVersionFile, path, file.Content)
+		return DetectResult{Sites: wholeFileSite(SiteGoVersionFile, path, content)}
 	case ShapeToolVersions:
-		return detectToolVersions(path, file.Content)
+		return DetectResult{Sites: detectToolVersions(path, content)}
 	case ShapeMise:
-		return detectMise(path, file.Content)
+		return DetectResult{Sites: detectMise(path, content)}
 	case ShapePackageJSON:
-		return detectPackageJSON(path, file.Content)
+		sites, partly := detectPackageJSON(path, content)
+		return DetectResult{Sites: sites, PartlyRead: partly}
 	case ShapePyProject:
-		return detectPyProject(path, file.Content)
+		return DetectResult{Sites: detectPyProject(path, content)}
 	case ShapeSetupCfg:
-		return detectSetupCfg(path, file.Content)
+		return DetectResult{Sites: detectSetupCfg(path, content)}
 	case ShapeGoMod:
-		return detectGoMod(path, file.Content)
+		return DetectResult{Sites: detectGoMod(path, content)}
 	case ShapeNetlify:
-		return detectNetlify(path, file.Content)
+		return DetectResult{Sites: detectNetlify(path, content)}
 	case ShapeDockerfile:
-		return detectDockerfile(path, file.Content)
+		return DetectResult{Sites: detectDockerfile(path, content)}
 	case ShapeGitHubWorkflow:
-		return detectWorkflow(path, file.Content)
+		return DetectResult{Sites: detectWorkflow(path, content)}
 	default:
-		return nil
+		return DetectResult{}
 	}
 }
 
@@ -207,8 +238,15 @@ var packageJSONPaths = map[string]struct {
 	"volta.node":     {SiteNodeVolta, "volta.node"},
 }
 
-func detectPackageJSON(path, content string) []RawSite {
-	hits := scanJSONScalars(content, packageJSONPaths)
+// detectPackageJSON reads the three declarations a package.json can carry.
+//
+// It returns what it read AND whether the document parsed to the end, because
+// a package.json that does not parse is not a package.json that declares
+// nothing. The two are told apart in the census: the sites found before the
+// syntax error are reported as ordinary rows, and the file is named as one
+// this census only read part of.
+func detectPackageJSON(path, content string) ([]RawSite, bool) {
+	hits, err := scanJSONScalars(content, packageJSONPaths)
 	var out []RawSite
 	for _, h := range hits {
 		entry := packageJSONPaths[h.path]
@@ -231,7 +269,7 @@ func detectPackageJSON(path, content string) []RawSite {
 		}
 		out = append(out, site)
 	}
-	return out
+	return out, err != nil
 }
 
 // splitToolPin reads the tool's name out of `pnpm@10.28.1`. The name matters:
@@ -267,14 +305,18 @@ type jsonScalar struct {
 // because it is the parser the rest of the world's tools agree with, and
 // because Decoder.InputOffset gives the byte position a token was read at --
 // which is what turns a value into a line a reader can open their editor on.
-// A document that does not parse reports nothing: package.json files that are
-// not JSON exist, and guessing at one would anchor a row to a line that means
-// nothing.
+//
+// A document that does not parse to the end reports what it read before the
+// error, and the error. Nothing is guessed past the break -- the scanner does
+// not resume, and every value it returns was read by the real parser off a
+// real line -- but nothing already read is thrown away either. Discarding it
+// is what made `head -n 2000 package.json`, which is the bundle recipe in this
+// app's own README, report a repository as declaring nothing at all.
 func scanJSONScalars(content string, want map[string]struct {
 	code    string
 	locator string
 },
-) []jsonScalar {
+) ([]jsonScalar, error) {
 	dec := json.NewDecoder(strings.NewReader(content))
 	dec.UseNumber()
 	offsets := newLineIndex(content)
@@ -331,10 +373,23 @@ func scanJSONScalars(content string, want map[string]struct {
 	}
 
 	if err := walk("", 1); err != nil {
-		return nil
+		return out, err
 	}
-	return out
+	// A document with trailing content -- `{} {}` or `{}garbage` -- is not one
+	// document, and encoding/json only says so when it is asked for the next
+	// token.
+	if _, err := dec.Token(); err != io.EOF {
+		return out, errTrailingJSON
+	}
+	return out, nil
 }
+
+// errTrailingJSON is returned when a file holds more than one JSON document.
+var errTrailingJSON = jsonTrailingError{}
+
+type jsonTrailingError struct{}
+
+func (jsonTrailingError) Error() string { return "more than one JSON document in the file" }
 
 // errUnexpectedJSONKey is returned when an object key is not a string, which
 // encoding/json does not produce but which the type switch above must still
@@ -414,6 +469,7 @@ func detectPyProject(path, content string) []RawSite {
 			Line:    i + 1,
 			Locator: "[project] requires-python",
 			Value:   strings.TrimSpace(value),
+			Grammar: GrammarPEP440,
 		})
 	}
 	return out
@@ -442,6 +498,7 @@ func detectSetupCfg(path, content string) []RawSite {
 			Line:    i + 1,
 			Locator: "[options] python_requires",
 			Value:   strings.TrimSpace(value),
+			Grammar: GrammarPEP440,
 		})
 	}
 	return out

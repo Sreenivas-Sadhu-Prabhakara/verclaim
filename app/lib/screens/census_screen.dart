@@ -324,6 +324,15 @@ class _CensusScreenState extends State<CensusScreen> {
                   style: TextStyle(color: palette.noticeText, fontSize: 13),
                 ),
               ),
+            for (final path in census.filesPartlyRead)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  '$path is not valid JSON: it was read only as far as the syntax '
+                  'holds, so anything after that point is not in this census.',
+                  style: TextStyle(color: palette.noticeText, fontSize: 13),
+                ),
+              ),
             if (census.sitesWithoutCatalogueEntry > 0)
               Padding(
                 padding: const EdgeInsets.only(top: 6),
